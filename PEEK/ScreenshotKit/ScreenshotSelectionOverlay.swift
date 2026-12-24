@@ -755,10 +755,7 @@ final class ScreenshotSelectionModel {
         if let handle = resizeHandle(at: point, in: selectionRect) {
             return .resize(handle)
         }
-        if selectionRect.contains(point) {
-            return .move
-        }
-        return .precision
+        return selectionRect.contains(point) ? .move : .standard
     }
 
     private func finish(_ rect: CGRect) {
@@ -857,7 +854,7 @@ final class ScreenshotSelectionOverlayView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            options: [.activeInActiveApp, .cursorUpdate, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -865,9 +862,18 @@ final class ScreenshotSelectionOverlayView: NSView {
         trackingAreaReference = area
     }
 
-    override func resetCursorRects() {
-        let kind = model.pointerLocation.map(model.cursorKind(at:)) ?? .precision
-        addCursorRect(bounds, cursor: Self.cursor(for: kind))
+    override func cursorUpdate(with event: NSEvent) {
+        updateCursor(at: globalPoint(for: event))
+    }
+
+    // Tool changes and mouse-up can put a different panel under a stationary
+    // pointer. Only the topmost overlay may refresh its cursor in that case.
+    func refreshCursorUnderMouse() {
+        let point = NSEvent.mouseLocation
+        guard let window, window.isVisible, window.frame.contains(point),
+              NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == window.windowNumber
+        else { return }
+        updateCursor(at: point)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -916,7 +922,6 @@ final class ScreenshotSelectionOverlayView: NSView {
     override func mouseExited(with event: NSEvent) {
         guard !model.isEditing else { return }
         model.pointerExited()
-        NSCursor.arrow.set()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -940,7 +945,7 @@ final class ScreenshotSelectionOverlayView: NSView {
         if let colorPoint = model.mouseUp(at: point) {
             copyPixelColor(at: colorPoint)
         }
-        updateCursor(at: point)
+        refreshCursorUnderMouse()
     }
 
     override func keyDown(with event: NSEvent) {
@@ -977,7 +982,6 @@ final class ScreenshotSelectionOverlayView: NSView {
 
     private func updateCursor(at point: CGPoint) {
         Self.cursor(for: model.cursorKind(at: point)).set()
-        window?.invalidateCursorRects(for: self)
     }
 
     private static func cursor(for kind: ScreenshotSelectionCursorKind) -> NSCursor {
