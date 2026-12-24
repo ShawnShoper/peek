@@ -485,7 +485,7 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
     private var selectionResizeOrigin: (handle: ScreenshotResizeHandle, rect: CGRect)?
     private var externalSelectionOrigin: CGRect?
     private var cachedToolbarSize = CGSize(width: 640, height: 44)
-    private let toolbarRoot = NSStackView()
+    private let toolbarRoot = ScreenshotToolbarStackView(frame: .zero)
     private let mainToolbarEffect = NSVisualEffectView()
     private let contextPaletteEffect = NSVisualEffectView()
     private let contextPaletteRow = NSStackView()
@@ -2098,6 +2098,25 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return formatter.string(from: Date())
+    }
+}
+
+@MainActor
+private final class ScreenshotToolbarStackView: NSStackView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.cursorUpdate, .activeInActiveApp, .inVisibleRect],
+            owner: self, userInfo: nil
+        ))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
     }
 }
 

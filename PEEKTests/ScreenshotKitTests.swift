@@ -2605,22 +2605,77 @@ final class ScreenshotKitTests: XCTestCase {
             appKitReferenceTop: screen.maxY
         )
         let model = ScreenshotSelectionModel(desktop: desktop)
+        XCTAssertNil(model.pointerLocation)
         XCTAssertEqual(model.cursorKind(at: CGPoint(x: 200, y: 200)), .precision)
 
         model.mouseDown(at: CGPoint(x: 100, y: 120), clickCount: 1)
         model.mouseDragged(to: CGPoint(x: 500, y: 420))
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 500, y: 420)), .precision)
         _ = model.mouseUp(at: CGPoint(x: 500, y: 420))
 
         XCTAssertEqual(model.cursorKind(at: CGPoint(x: 300, y: 260)), .move)
         XCTAssertEqual(model.cursorKind(at: CGPoint(x: 220, y: 420)), .resize(.north))
         XCTAssertEqual(model.cursorKind(at: CGPoint(x: 100, y: 260)), .resize(.west))
         XCTAssertEqual(model.cursorKind(at: CGPoint(x: 500, y: 420)), .resize(.northEast))
-        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 700, y: 600)), .precision)
+        // Selection-only capture waits for Enter after mouse-up.
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 700, y: 600)), .standard)
+        model.pointerExited()
+        XCTAssertNil(model.pointerLocation)
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 700, y: 600)), .standard)
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 300, y: 260)), .move)
 
         model.mouseDown(at: CGPoint(x: 300, y: 260), clickCount: 1)
         XCTAssertEqual(model.cursorKind(at: CGPoint(x: 900, y: 700)), .move)
         model.mouseDragged(to: CGPoint(x: 340, y: 300))
         _ = model.mouseUp(at: CGPoint(x: 340, y: 300))
+    }
+
+    @MainActor
+    func testInlineSelectionOverlayUsesArrowAtToolbarAndOutsidePointsAfterRegionDrag() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1_440, height: 900)
+        let desktop = ScreenshotDesktopGeometry(
+            displays: [ScreenshotDisplayGeometry(displayID: 1, screenFrame: screen)],
+            desktopBounds: screen,
+            windowCandidates: [],
+            appKitReferenceTop: screen.maxY
+        )
+        let model = ScreenshotSelectionModel(desktop: desktop)
+        // Region capture opens the inline editor on mouse-up. Its default
+        // select tool immediately re-enables interaction on the frozen overlay.
+        model.onSelectionReady = { [weak model] _ in
+            model?.beginEditing()
+            model?.setSelectionInteractionEnabled(true)
+        }
+        model.mouseDown(at: CGPoint(x: 500, y: 300), clickCount: 1)
+        model.mouseDragged(to: CGPoint(x: 900, y: 560))
+        _ = model.mouseUp(at: CGPoint(x: 900, y: 560))
+        let selection = try XCTUnwrap(model.selectionRect)
+        let toolbar = screenshotInlineToolbarFrame(
+            selectionRect: selection,
+            toolbarSize: CGSize(width: 640, height: 44),
+            screenFrame: screen
+        )
+        let toolbarCenter = CGPoint(x: toolbar.midX, y: toolbar.midY)
+        let canvasCenter = CGPoint(x: selection.midX, y: selection.midY)
+        let outside = CGPoint(x: 1_100, y: 700)
+
+        XCTAssertNil(model.pointerLocation)
+        XCTAssertEqual(model.cursorKind(at: toolbarCenter), .standard)
+        XCTAssertEqual(model.cursorKind(at: outside), .standard)
+        XCTAssertEqual(model.cursorKind(at: canvasCenter), .move)
+        let eastEdge = CGPoint(x: selection.maxX + 4, y: selection.midY)
+        let northEastCorner = CGPoint(x: selection.maxX + 4, y: selection.maxY + 4)
+        XCTAssertEqual(model.cursorKind(at: eastEdge), .resize(.east))
+        XCTAssertEqual(model.cursorKind(at: northEastCorner), .resize(.northEast))
+
+        model.setSelectionInteractionEnabled(false)
+        XCTAssertNil(model.pointerLocation)
+        XCTAssertEqual(model.cursorKind(at: toolbarCenter), .standard)
+        XCTAssertEqual(model.cursorKind(at: outside), .standard)
+        model.setSelectionInteractionEnabled(true)
+        XCTAssertNil(model.pointerLocation)
+        XCTAssertEqual(model.cursorKind(at: outside), .standard)
+        XCTAssertEqual(model.cursorKind(at: canvasCenter), .move)
     }
 
     @MainActor
@@ -2673,14 +2728,20 @@ final class ScreenshotKitTests: XCTestCase {
         XCTAssertEqual(model.selectionRect, CGRect(x: 140, y: 150, width: 400, height: 300))
 
         model.mouseDown(at: CGPoint(x: 540, y: 300), clickCount: 1)
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 760, y: 520)), .resize(.east))
         model.mouseDragged(to: CGPoint(x: 600, y: 300))
         _ = model.mouseUp(at: CGPoint(x: 600, y: 300))
         XCTAssertEqual(model.selectionRect, CGRect(x: 140, y: 150, width: 460, height: 300))
 
-        model.mouseDown(at: CGPoint(x: 760, y: 520), clickCount: 1)
+        let reselectStart = CGPoint(x: 760, y: 520)
+        XCTAssertEqual(model.cursorKind(at: reselectStart), .standard)
+        model.mouseDown(at: reselectStart, clickCount: 1)
+        XCTAssertEqual(model.cursorKind(at: reselectStart), .precision)
         model.mouseDragged(to: CGPoint(x: 1_000, y: 700))
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 1_000, y: 700)), .precision)
         _ = model.mouseUp(at: CGPoint(x: 1_000, y: 700))
         XCTAssertEqual(model.selectionRect, CGRect(x: 760, y: 520, width: 240, height: 180))
+        XCTAssertEqual(model.cursorKind(at: CGPoint(x: 300, y: 260)), .standard)
         XCTAssertEqual(commits.last, model.selectionRect)
         XCTAssertEqual(previews.last, model.selectionRect)
 

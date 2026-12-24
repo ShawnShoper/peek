@@ -467,9 +467,7 @@ final class ScreenshotCaptureCoordinator {
             views.forEach { $0.needsDisplay = true }
         }
         model.onCursorChange = { [views] in
-            views.forEach { view in
-                view.window?.invalidateCursorRects(for: view)
-            }
+            views.forEach { $0.refreshCursorUnderMouse() }
         }
         model.onCancel = { [weak self] in
             self?.complete(sessionID: sessionID, with: .success(nil))
