@@ -220,6 +220,7 @@ struct SettingsView: View {
     @State private var fileIndexMessage: String?
     @State private var initialIndexProgress: FileSearchInitialIndexProgressSnapshot?
     @State private var indexMetadata: FileSearchIndexMetadata?
+    @State private var indexWriteBytes: UInt64 = 0
     @State private var rootIndexStatuses: [String: FileSearchRootIndexStatus] = [:]
     @State private var selectedDocumentDirectoryID: String?
     @State private var queuedRootRefreshPaths: Set<String> = []
@@ -658,15 +659,32 @@ struct SettingsView: View {
                 .help(L10n.tr("添加不搜索的文件或文件夹"))
             }
 
+            Toggle(L10n.tr("排除开发缓存"), isOn: Binding(
+                get: { exclusionSettings.policy.excludeDevelopmentCaches },
+                set: { exclusionSettings.setExcludeDevelopmentCaches($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .help(L10n.tr("跳过 Maven、Gradle、npm、Yarn、Cargo 和 Docker Buildx 缓存"))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    if exclusionSettings.policy.paths.isEmpty {
+                    if exclusionSettings.policy.paths.isEmpty && !exclusionSettings.policy.excludeDevelopmentCaches {
                         searchEmptyState(
                             icon: "shield",
                             title: L10n.tr("没有搜索排除项"),
                             message: L10n.tr("只有你主动添加的内容才会显示在这里。")
                         )
                     } else {
+                        if exclusionSettings.policy.excludeDevelopmentCaches {
+                            Text(L10n.tr("跳过 Maven、Gradle、npm、Yarn、Cargo 和 Docker Buildx 缓存"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                        }
                         ForEach(Array(exclusionSettings.policy.paths.enumerated()), id: \.element) { index, path in
                             searchPathRow(
                                 path: displayPath(path),
@@ -684,7 +702,7 @@ struct SettingsView: View {
             }
 
             searchPaneFooter(
-                exclusionSettings.policy.paths.isEmpty
+                exclusionSettings.policy.paths.isEmpty && !exclusionSettings.policy.excludeDevelopmentCaches
                     ? L10n.tr("初始为空；PEEK 不替你添加排除目录。")
                     : L10n.tr("排除项将在下一次后台索引维护时生效。")
             )
@@ -720,6 +738,17 @@ struct SettingsView: View {
                 if isIndexUpdating {
                     indexProgressBar
                 }
+                HStack(spacing: 8) {
+                    let bytes = ByteCountFormatter.string(fromByteCount: Int64(clamping: indexWriteBytes), countStyle: .binary)
+                    Label(L10n.tr("今日索引期间进程写入：%@", bytes), systemImage: "internaldrive")
+                    if indexWriteBytes >= FileSearchWriteMeter.warningBytes {
+                        Label(L10n.tr("写入已达 1 GiB，请检查是否反复重建"), systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer()
+                }
+                .font(.caption)
+                .help(L10n.tr("包含索引期间 PEEK 的其他写入，按本地日期统计。"))
 
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
@@ -2183,13 +2212,15 @@ struct SettingsView: View {
             if let root = progress.currentRootName, !root.isEmpty {
                 lines.append(L10n.tr("目录：%@", root))
             }
-            lines.append(
-                L10n.tr(
+            if progress.isStreaming {
+                lines.append(progress.localizedCompactDetail)
+            } else {
+                lines.append(L10n.tr(
                     "进度：已索引 %lld / 已发现 %lld 项",
                     Int64(progress.indexedItems),
                     Int64(progress.discoveredItems)
-                )
-            )
+                ))
+            }
             lines.append(contentsOf: progress.recentPaths.reversed().map {
                 L10n.tr("正在处理：%@", $0)
             })
@@ -2237,6 +2268,7 @@ struct SettingsView: View {
     }
 
     private func refreshIndexStatus() async {
+        indexWriteBytes = FileSearchWriteMeter.bytes(in: FileSearchIndexDefaultsStore(defaults: .standard))
         initialIndexProgress = await FileSearchInitialIndexProgressTracker
             .shared.snapshot()
         indexMetadata = await FileSearchIndexRuntime.shared.metadata()

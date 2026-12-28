@@ -2884,7 +2884,39 @@ final class ScreenshotKitTests: XCTestCase {
     }
 
     @MainActor
-    func testMovedInlineSelectionRendersLatestFrozenRectangleInsteadOfOriginalBase() throws {
+    func testOverlayCloseDetachesImageHierarchyEvenWhenPanelIsRetained() throws {
+        let panel = ScreenshotOverlayPanel(contentRect: CGRect(x: 0, y: 0, width: 48, height: 48),
+                                          styleMask: [.borderless], backing: .buffered, defer: false)
+        weak var released: NSView?
+        autoreleasepool {
+            let view = NSImageView()
+            view.image = NSImage(size: CGSize(width: 48, height: 48))
+            panel.contentView = view
+            released = view
+            XCTAssertNotNil(released)
+            panel.releaseContentAndClose()
+        }
+        XCTAssertNil(panel.contentView)
+        XCTAssertNil(released)
+    }
+
+    @MainActor
+    func testCommittedInlineSelectionExportsWithoutAnotherCrop() async throws {
+        let rect = CGRect(x: 40, y: -50, width: 12, height: 8)
+        let image = try makeSolidScreenshotImage(.systemBlue, size: rect.size)
+        let document = ScreenshotAnnotationDocument(baseImage: image)
+        let work = try screenshotInlineRenderWork(
+            selectionRect: rect, capturedRect: rect, renderSelection: { _ in
+                XCTFail("Committed pixels should be reused")
+                throw ScreenshotCaptureError.imageRenderingFailed
+            }, document: document)
+        let rendered = try await ScreenshotAnnotationRenderWorker.shared.render(work)
+        XCTAssertEqual(rendered.cgImage.width, 12)
+        XCTAssertEqual(rendered.cgImage.height, 8)
+    }
+
+    @MainActor
+    func testMovedInlineSelectionRendersLatestFrozenRectangleInsteadOfOriginalBase() async throws {
         let originalBase = try makeSolidScreenshotImage(
             NSColor(deviceRed: 1, green: 0, blue: 0, alpha: 1),
             size: CGSize(width: 8, height: 6)
@@ -2897,8 +2929,9 @@ final class ScreenshotKitTests: XCTestCase {
         let movedRect = CGRect(x: 320, y: 180, width: 8, height: 6)
         var requestedRects: [CGRect] = []
 
-        let rendered = try screenshotRenderedInlineSelection(
+        let work = try screenshotInlineRenderWork(
             selectionRect: movedRect,
+            capturedRect: CGRect(origin: .zero, size: movedRect.size),
             renderSelection: { rect in
                 requestedRects.append(rect)
                 return movedBase
@@ -2906,6 +2939,7 @@ final class ScreenshotKitTests: XCTestCase {
             document: document
         )
 
+        let rendered = try await ScreenshotAnnotationRenderWorker.shared.render(work).image
         XCTAssertEqual(requestedRects, [movedRect])
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(
             rendered.tiffRepresentation

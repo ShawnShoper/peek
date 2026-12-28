@@ -16,6 +16,7 @@ enum PEEKPreferenceKey {
     static let showUsageMedal = "usage.showMedal"
     static let appearanceMode = "appearance.mode"
     static let appLanguage = "app.language"
+    static let excludeDevelopmentCaches = "search.exclusions.developmentCaches"
     static let exclusionPaths = "search.exclusions.paths"
     static let applicationRootPaths = "search.applicationRoots.paths"
     static let documentDefaultRootPaths = "search.documentDefaultRoots.paths"
@@ -175,27 +176,37 @@ struct SearchPanelPreferences: Equatable, Sendable {
     }
 }
 
-struct FileSearchExclusionPolicy: Equatable, Sendable {
-    var paths: [String]
+struct FileSearchExclusionPolicy: Equatable, Sendable, Codable {
+    let paths: [String]
+    let excludeDevelopmentCaches: Bool
 
-    init(paths: [String]) {
+    init(paths: [String], excludeDevelopmentCaches: Bool = false) {
         self.paths = Self.normalizedPaths(paths)
+        self.excludeDevelopmentCaches = excludeDevelopmentCaches
     }
 
     static func current(defaults: UserDefaults = .standard) -> FileSearchExclusionPolicy {
         FileSearchExclusionPolicy(
-            paths: defaults.stringArray(forKey: PEEKPreferenceKey.exclusionPaths) ?? []
+            paths: defaults.stringArray(forKey: PEEKPreferenceKey.exclusionPaths) ?? [],
+            excludeDevelopmentCaches: defaults.bool(forKey: PEEKPreferenceKey.excludeDevelopmentCaches)
         )
     }
 
+    // Match complete path components. Keep Maven settings, Docker contexts
+    // and project build scripts searchable even when the option is enabled.
+    static let cacheDirectories = [
+        "/.m2/repository", "/.gradle/caches", "/.gradle/wrapper/dists",
+        "/.npm/_cacache", "/.yarn/cache", "/.cargo/registry", "/.docker/buildx"
+    ]
+
     func excludes(_ url: URL, isDirectory: Bool) -> Bool {
-        let standardizedPath = url.standardizedFileURL.path
-        if paths.contains(where: {
-            standardizedPath == $0 || standardizedPath.hasPrefix($0 + "/")
-        }) {
-            return true
-        }
-        return false
+        excludes(path: url.standardizedFileURL.path)
+    }
+
+    func excludes(path: String) -> Bool {
+        if paths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) { return true }
+        guard excludeDevelopmentCaches, path.contains("/.") else { return false }
+        return Self.cacheDirectories.contains { path.hasSuffix($0) || path.contains($0 + "/") }
     }
 
     private static func normalizedPaths(_ values: [String]) -> [String] {
@@ -239,14 +250,19 @@ final class FileSearchExclusionSettings: ObservableObject {
         persist(FileSearchExclusionPolicy(paths: []))
     }
 
+    func setExcludeDevelopmentCaches(_ enabled: Bool) {
+        persist(.init(paths: policy.paths, excludeDevelopmentCaches: enabled))
+    }
+
     private func update(paths: [String]) {
-        persist(FileSearchExclusionPolicy(paths: paths))
+        persist(.init(paths: paths, excludeDevelopmentCaches: policy.excludeDevelopmentCaches))
     }
 
     private func persist(_ newPolicy: FileSearchExclusionPolicy) {
         guard newPolicy != policy else { return }
         policy = newPolicy
         defaults.set(newPolicy.paths, forKey: PEEKPreferenceKey.exclusionPaths)
+        defaults.set(newPolicy.excludeDevelopmentCaches, forKey: PEEKPreferenceKey.excludeDevelopmentCaches)
         FileSearchIndexRuntime.shared.authorizedRootsDidChange()
     }
 }

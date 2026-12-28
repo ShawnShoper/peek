@@ -79,13 +79,11 @@ actor FileSearchActivityGate {
             blockers.insert(.thermalPressure)
         }
 
-        let secondsSinceInput = CGEventSource.secondsSinceLastEventType(
-            .combinedSessionState,
-            eventType: .null
-        )
-        if secondsSinceInput.isFinite,
-           secondsSinceInput < requiredIdleDuration {
-            blockers.insert(.userActive)
+        if requiredIdleDuration > 0, !ignoredBlockers.contains(.userActive) {
+            let secondsSinceInput = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null)
+            if secondsSinceInput.isFinite, secondsSinceInput < requiredIdleDuration {
+                blockers.insert(.userActive)
+            }
         }
         blockers.subtract(ignoredBlockers)
         return FileSearchActivityGateSnapshot(blockers: blockers)

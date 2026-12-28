@@ -697,10 +697,7 @@ final class ScreenshotCaptureCoordinator {
         session.model.onSelectionReady = nil
         session.model.onFinish = nil
         inlineEditorController.closeAll()
-        session.panels.forEach {
-            $0.orderOut(nil)
-            $0.close()
-        }
+        session.panels.forEach { $0.releaseContentAndClose() }
         session.continuation.resume(with: result)
     }
 }

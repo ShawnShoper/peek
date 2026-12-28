@@ -1,6 +1,27 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "索引版本较新，请更新 PEEK" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "This index was created by a newer version. Please update PEEK." } } }
+    },
+    "今日索引期间进程写入：%@" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Process writes during indexing today: %@" } } }
+    },
+    "写入已达 1 GiB，请检查是否反复重建" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Writes reached 1 GiB. Check for repeated rebuilds." } } }
+    },
+    "包含索引期间 PEEK 的其他写入，按本地日期统计。" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Includes other PEEK writes during indexing. Totals reset at local midnight." } } }
+    },
+    "排除开发缓存" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Exclude developer caches" } } }
+    },
+    "跳过 Maven、Gradle、npm、Yarn、Cargo 和 Docker Buildx 缓存" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Skip Maven, Gradle, npm, Yarn, Cargo and Docker Buildx caches" } } }
+    },
+    "已索引 %lld 项 · 目录 %d/%d" : {
+      "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "%lld items indexed · Folder %d/%d" } } }
+    },
     "种子勋章" : {
       "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Seed Medal" } } }
     },

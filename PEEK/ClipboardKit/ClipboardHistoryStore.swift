@@ -14,7 +14,9 @@ actor ClipboardHistoryStore {
 
     private let configuredRootURL: URL?
     private let limits: ClipboardHistoryLimits
-    private var database: OpaquePointer?
+    // All operational access stays on the actor. As in FileSearchIndexStore,
+    // the last owner also closes the handle if explicit shutdown was skipped.
+    nonisolated(unsafe) private var database: OpaquePointer?
     private var rootURL: URL?
     private var payloadDirectoryURL: URL?
     private var pendingDeletionDirectoryURL: URL?
@@ -25,6 +27,10 @@ actor ClipboardHistoryStore {
     ) {
         configuredRootURL = rootURL
         self.limits = limits
+    }
+
+    deinit {
+        if let database { sqlite3_close_v2(database) }
     }
 
     func loadRecords() throws -> [ClipboardHistoryRecord] {
@@ -224,7 +230,7 @@ actor ClipboardHistoryStore {
 
     func close() {
         if let database {
-            sqlite3_close(database)
+            sqlite3_close_v2(database)
             self.database = nil
         }
     }

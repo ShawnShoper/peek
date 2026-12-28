@@ -834,6 +834,7 @@ final class ScreenshotSelectionOverlayView: NSView {
             cgImage: display.image,
             size: display.screenFrame.size
         )
+        frozenImage.cacheMode = .never
         self.model = model
         self.diagnosticSession = diagnosticSession
         super.init(frame: CGRect(origin: .zero, size: display.screenFrame.size))
@@ -1351,4 +1352,14 @@ final class ScreenshotSelectionOverlayView: NSView {
 final class ScreenshotOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    // AppKit can retain a closed panel. Detach its layer-backed hierarchy
+    // immediately so that it no longer owns the frozen desktop or editor.
+    func releaseContentAndClose(alreadyClosing: Bool = false) {
+        delegate = nil
+        orderOut(nil)
+        makeFirstResponder(nil)
+        contentView = nil
+        if !alreadyClosing { close() }
+    }
 }
