@@ -7,6 +7,834 @@ import XCTest
 @testable import PEEK
 
 final class FileSearchTests: XCTestCase {
+    func testInitialPassPreservesPerFileNamesAndLocalizedKinds() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let files = ["alpha.txt", "beta.txt", "gamma.md", "テスト.txt", "another.unknown-peek", "bare"]
+            .map { root.appendingPathComponent($0) }
+        for file in files { try Data("test".utf8).write(to: file) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), configuration: indexingTestConfiguration)
+        let completed = await indexer.run(mode: .full)
+        XCTAssertEqual(completed, .completed(mode: .full, roots: 1, items: files.count + 1))
+        for file in files {
+            let labels = try file.resourceValues(forKeys: [.localizedNameKey, .localizedTypeDescriptionKey])
+            let displayName = labels.localizedName ?? file.lastPathComponent
+            let matches = try await store.query(.init(query: displayName, includeHidden: true))
+            let result = try XCTUnwrap(matches.results.first { $0.item.id == file.standardizedFileURL.path })
+            XCTAssertEqual(result.item.displayName, displayName)
+            if let kind = labels.localizedTypeDescription { XCTAssertEqual(result.item.typeDescription, kind) }
+        }
+        await store.close()
+    }
+
+    func testDenseRetentionSurvivesReopenAndLaterReplacement() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let files = (0..<128).map {
+            item(path: root.path + "/unit-\($0)", name: "unit-\($0)", kind: .file)
+        }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(files, in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        let saved = FileSearchScanCheckpoint(
+            token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: files[99].id, descend: false,
+            indexed: files.count, statistics: .init(indexedFiles: files.count)
+        )
+        try await store.upsert(files, in: token, checkpoint: saved)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 1)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_retained", at: context.databaseURL), 0)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM roots WHERE scan_checkpoint LIKE 'ranges:%'",
+                                       at: context.databaseURL), 1)
+        await store.close()
+        let reopened = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let restored = try await reopened.checkpoint(forRoot: root.path)
+        XCTAssertEqual(restored?.token, token)
+        try await reopened.upsert([item(path: files[70].id, name: "new-name", kind: .folder)], in: token)
+        let pending = try await reopened.query(.init(query: "new-name"))
+        XCTAssertTrue(pending.results.isEmpty)
+        try await reopened.commitRootGeneration(token)
+        let metadata = try await reopened.metadata()
+        XCTAssertEqual(metadata.statistics.indexedFiles, 127)
+        XCTAssertEqual(metadata.statistics.indexedFolders, 1)
+        let updated = try await reopened.query(.init(query: "new-name"))
+        XCTAssertEqual(updated.results.first?.item.id, files[70].id)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 0)
+        await reopened.close()
+    }
+
+    func testMoveIntoGapDoesNotInheritRetentionFromNeighboringKeys() async throws {
+        let context = makeContext()
+        let root = URL(fileURLWithPath: "/authorized", isDirectory: true)
+        let files = (0..<20).map {
+            item(path: root.path + "/entry-\($0 + 100)", name: "entry-\($0 + 100)", kind: .file)
+        }
+        let source = root.appendingPathComponent("outside")
+        let destination = root.appendingPathComponent("entry-110b")
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(files + [item(path: source.path, name: "outside", kind: .file)], in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        let saved = FileSearchScanCheckpoint(
+            token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: files[19].id, descend: false,
+            indexed: files.count, statistics: .init(indexedFiles: files.count)
+        )
+        try await store.upsert(files, in: token, checkpoint: saved)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 1)
+        try await store.movePathPrefix(from: source, to: destination)
+        try await store.commitRootGeneration(token)
+        let metadata = try await store.metadata()
+        XCTAssertEqual(metadata.statistics.indexedFiles, files.count)
+        let pending = try await store.dirtyRevision(for: destination.path)
+        XCTAssertNotNil(pending)
+        let changed = try await store.query(.init(query: "outside"))
+        XCTAssertTrue(changed.results.isEmpty)
+        await store.close()
+    }
+
+    func testLegacyDeltaResumesWithRangesAndRollsBackFailedPublication() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let files = (0..<33).map {
+            item(path: root.path + "/key-\($0 + 100)", name: "key-\($0 + 100)", kind: .file)
+        }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(files, in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        let partial = FileSearchScanCheckpoint(
+            token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: files[0].id, descend: false,
+            indexed: 1, statistics: .init(indexedFiles: 1)
+        )
+        try await store.upsert([files[0]], in: token, checkpoint: partial)
+        await store.close()
+
+        // Simulate the previous v9 store, suspended after one ordinary key.
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        let legacy = """
+            DROP TABLE scan_ranges;
+            UPDATE roots SET scan_checkpoint = 'delta:' || substr(scan_checkpoint, 8);
+            """
+        XCTAssertEqual(sqlite3_exec(writer, legacy, nil, nil, nil), SQLITE_OK)
+        let reopened = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let restored = try await reopened.checkpoint(forRoot: root.path)
+        XCTAssertEqual(restored?.token, token)
+        let saved = FileSearchScanCheckpoint(
+            token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: files[31].id, descend: false,
+            indexed: 32, statistics: .init(indexedFiles: 32)
+        )
+        try await reopened.upsert(Array(files[1...31]), in: token, checkpoint: saved)
+        let fail = """
+            CREATE TRIGGER fail_publication BEFORE DELETE ON scan_retained
+            BEGIN SELECT RAISE(ABORT, 'rollback ranges'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(writer, fail, nil, nil, nil), SQLITE_OK)
+        do {
+            try await reopened.commitRootGeneration(token)
+            XCTFail("Publication must roll back")
+        } catch FileSearchIndexStoreError.sqlite(let message, _) {
+            XCTAssertTrue(message.contains("rollback ranges"))
+        }
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 1)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries", at: context.databaseURL), 33)
+        XCTAssertEqual(sqlite3_exec(writer, "DROP TRIGGER fail_publication", nil, nil, nil), SQLITE_OK)
+        try await reopened.commitRootGeneration(token)
+        let stats = try await reopened.metadata().statistics
+        XCTAssertEqual(stats.indexedFiles, 32)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 0)
+        await reopened.close()
+    }
+
+    func testRetainedRangesNeverCoverHolesOrOvercountProtectedSubtrees() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let dir = root.path + "/外层_%"
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let files = (0..<96).map {
+            item(path: dir + "/a/entry-\($0)", name: "entry-\($0)", kind: .file)
+        }
+        let parent = item(path: dir + "/a", name: "a", kind: .folder)
+        let gap = item(path: dir + "/a-b", name: "must-disappear", kind: .file)
+        let nearby = item(path: dir + "-sibling", name: "untouched", kind: .file)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(files + [parent, gap, nearby], in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        let saved = FileSearchScanCheckpoint(
+            token: token, target: dir, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: files[9].id, descend: false,
+            indexed: files.count + 1, statistics: .init(indexedFiles: files.count, indexedFolders: 1)
+        )
+        // A DFS walk visits a/entry before a-b. One duplicate must not
+        // compensate for the deleted sibling in a range count.
+        try await store.upsert([parent] + files + [files[0]], in: token, checkpoint: saved)
+        XCTAssertGreaterThan(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 0)
+        let protected = try await store.preserveCommittedEntries(
+            under: dir + "/a", excluding: [], in: token, afterPath: nil, limit: 128)
+        XCTAssertTrue(protected.entries.isEmpty)
+        try await store.upsert([item(path: files[88].id, name: "changed", kind: .folder)], in: token)
+        try await store.commitSubtreeGeneration(token, path: dir)
+        let stats = try await store.metadata().statistics
+        XCTAssertEqual(stats.indexedFiles, 96)
+        XCTAssertEqual(stats.indexedFolders, 2)
+        let removed = try await store.query(.init(query: "must-disappear"))
+        let kept = try await store.query(.init(query: "untouched"))
+        XCTAssertTrue(removed.results.isEmpty)
+        XCTAssertEqual(kept.results.first?.item.id, nearby.id)
+        await store.close()
+    }
+
+    func testRetainedPathCleanupRollsBackEarlierPagesAndIsolatesOtherRoots() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        let other = root.appendingPathComponent("Other", isDirectory: true)
+        let batch = FileSearchCleanup.maximumBatchSize
+        let last = item(path: root.path + "/zz-last", name: "zz-last", kind: .file)
+        let files = (0..<batch).map {
+            item(path: root.path + "/file-\($0)", name: "file-\($0)", kind: .file)
+        } + [last]
+        let sibling = item(path: other.path + "/keep", name: "keep", kind: .file)
+        for (directory, items) in [(root, files), (other, [sibling])] {
+            let token = try await store.beginRootGeneration(rootURL: directory)
+            try await store.upsert(items, in: token)
+            try await store.commitRootGeneration(token)
+        }
+        let pending = try await store.beginComparison(rootURL: other)
+        try await store.upsert([sibling], in: pending)
+        let token = try await store.beginComparison(rootURL: root)
+        try await store.upsert(files, in: token)
+        let count = "SELECT count(*) FROM scan_retained"
+        XCTAssertEqual(try indexScalar(count, at: context.databaseURL), Int32(batch + 2))
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        let failLastPage = """
+            CREATE TRIGGER fail_last BEFORE DELETE ON scan_retained
+            WHEN OLD.path LIKE '%/zz-last' BEGIN SELECT RAISE(ABORT, 'last page'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(writer, failLastPage, nil, nil, nil), SQLITE_OK)
+        do {
+            try await store.commitRootGeneration(token)
+            XCTFail("The last page must fail")
+        } catch FileSearchIndexStoreError.sqlite(let message, _) {
+            XCTAssertTrue(message.contains("last page"))
+        }
+        XCTAssertEqual(try indexScalar(count, at: context.databaseURL), Int32(batch + 2))
+        XCTAssertEqual(sqlite3_exec(writer, "DROP TRIGGER fail_last", nil, nil, nil), SQLITE_OK)
+        try await store.commitRootGeneration(token)
+        XCTAssertEqual(try indexScalar(count, at: context.databaseURL), 1)
+        try await store.abortRootGeneration(pending)
+        XCTAssertEqual(try indexScalar(count, at: context.databaseURL), 0)
+        await store.close()
+    }
+
+    func testComparisonStagesOnlyChangesAndPublishesCountsAtomically() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let original = try await store.beginRootGeneration(rootURL: root)
+        let stable = (0..<50).map { item(path: root.path + "/same\($0)", name: "same\($0)", kind: .file) }
+        let old = item(path: root.path + "/change", name: "previous", kind: .file)
+        let removed = item(path: root.path + "/removed", name: "removed", kind: .file)
+        try await store.upsert(stable + [old, removed], in: original)
+        try await store.commitRootGeneration(original)
+        let next = stable + [
+            item(path: old.id, name: "replacement", kind: .folder),
+            item(path: root.path + "/added", name: "added", kind: .file)
+        ]
+        let trial = try await store.beginComparison(rootURL: root)
+        try await store.upsert(next, in: trial)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_retained", at: context.databaseURL), 50)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE generation = \(trial.generation)",
+                                       at: context.databaseURL), 2)
+        let visible = try await store.query(.init(query: "previous"))
+        XCTAssertEqual(visible.results.count, 1)
+        let hidden = try await store.query(.init(query: "replacement"))
+        XCTAssertTrue(hidden.results.isEmpty)
+        try await store.abortRootGeneration(trial)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_retained", at: context.databaseURL), 0)
+        let token = try await store.beginComparison(rootURL: root)
+        XCTAssertGreaterThan(token.generation, trial.generation)
+        try await store.upsert([old, old], in: token)
+        try await store.upsert(next, in: token)
+        try await store.markDirty(root.appendingPathComponent("arrived"))
+        try await store.commitRootGeneration(token)
+        let stats = try await store.metadata().statistics
+        XCTAssertEqual(stats.indexedFiles, 51)
+        XCTAssertEqual(stats.indexedFolders, 1)
+        let fresh = try await store.query(.init(query: "replacement"))
+        XCTAssertEqual(fresh.results.count, 1)
+        let gone = try await store.query(.init(query: "removed"))
+        XCTAssertTrue(gone.results.isEmpty)
+        let dirty = try await store.dirtyPaths()
+        XCTAssertEqual(dirty.map(\.lastPathComponent), ["arrived"])
+        let later = try await store.beginComparison(rootURL: root)
+        XCTAssertGreaterThan(later.generation, token.generation)
+        do {
+            try await store.commitRootGeneration(token)
+            XCTFail("a stale token should never publish another comparison")
+        } catch FileSearchIndexStoreError.staleGeneration {}
+        try await store.abortRootGeneration(later)
+        await store.close()
+    }
+
+    func testSubtreeComparisonLeavesPrefixNeighborsAndUnchangedRowsIntact() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let path = root.path + "/Module"
+        let stable = item(path: path + "/same", name: "same", kind: .file)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([
+            stable, item(path: path + "/gone", name: "gone", kind: .file),
+            item(path: path + "-other", name: "neighbor", kind: .folder)
+        ], in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        try await store.upsert([stable, item(path: path, name: "Module", kind: .folder)], in: token)
+        try await store.commitSubtreeGeneration(token, path: path)
+        let stats = try await store.metadata().statistics
+        XCTAssertEqual(stats.indexedFolders, 2)
+        XCTAssertEqual(stats.indexedFiles, 1)
+        let stableCount = try await store.committedItemCount(under: path, rootPath: root.path)
+        XCTAssertEqual(stableCount, 2)
+        let unrelated = try await store.query(.init(query: "neighbor"))
+        XCTAssertEqual(unrelated.results.count, 1)
+        await store.close()
+    }
+
+    func testFailedFullPassRetriesOnlyFailedRootAfterRelaunch() async throws {
+        let context = makeContext()
+        let missing = context.directory.appendingPathComponent("Missing", isDirectory: true)
+        let healthy = context.directory.appendingPathComponent("Healthy", isDirectory: true)
+        try FileManager.default.createDirectory(at: healthy, withIntermediateDirectories: true)
+        let suite = "PEEK-Retry-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let provider: FileSearchBackgroundRootProvider = { _ in .init(roots: [
+            .init(url: missing, scope: .files), .init(url: healthy, scope: .files)
+        ]) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let first = FileSearchIndexCoordinator(sink: store, rootProvider: provider, activityGate: .init(),
+            indexerConfiguration: indexingTestConfiguration, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let failed = await first.runNow()
+        guard case .failed = failed else { return XCTFail("expected a failed root: \(failed)") }
+        let queued = try await store.dirtyPaths()
+        XCTAssertEqual(queued.map(\.path), [missing.path])
+        await store.close()
+
+        let reopened = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let restarted = FileSearchIndexCoordinator(sink: reopened, rootProvider: provider, activityGate: .init(),
+            indexerConfiguration: indexingTestConfiguration, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let waiting = await restarted.runNow()
+        XCTAssertEqual(waiting, .noChanges)
+        try FileManager.default.createDirectory(at: missing, withIntermediateDirectories: true)
+        try await reopened.deferRetry(missing, now: Date(timeIntervalSinceNow: -86_500))
+        let recovered = await restarted.runNow()
+        XCTAssertEqual(recovered, .completed(mode: .incremental, roots: 1, items: 1))
+        let dirty = try await reopened.dirtyPaths()
+        XCTAssertTrue(dirty.isEmpty)
+        let count = try await reopened.committedItemCount()
+        XCTAssertEqual(count, 2)
+        await reopened.close()
+    }
+
+    func testWriteMeterUsesDeltasAndWarnsOncePerLocalDay() throws {
+        let suite = "PEEK-Writes-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let persisted = FileSearchIndexDefaultsStore(defaults: defaults)
+        let today = Date()
+        let tomorrow = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: today))
+        var meter = FileSearchWriteMeter()
+        let threshold = FileSearchWriteMeter.warningBytes
+        meter.begin(bytes: 100)
+        XCTAssertFalse(meter.record(100, in: persisted, date: today))
+        XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true)
+        XCTAssertFalse(meter.record(threshold, in: persisted, date: today))
+        XCTAssertTrue(meter.record(threshold + 100, in: persisted, date: today))
+        meter.begin(bytes: 0)
+        XCTAssertFalse(meter.record(50, in: persisted, date: today))
+        XCTAssertEqual(meter.runBytes, 50)
+        XCTAssertEqual(FileSearchWriteMeter.bytes(in: persisted, on: today), threshold + 50)
+        XCTAssertEqual(FileSearchWriteMeter.bytes(in: persisted, on: tomorrow), 0)
+        XCTAssertTrue(meter.record(threshold + 50, in: persisted, date: tomorrow))
+        XCTAssertEqual(FileSearchWriteMeter.bytes(in: persisted, on: tomorrow), threshold)
+    }
+
+    func testEventAndScheduledMaintenanceBoundOldGenerationCleanup() async {
+        let sink = MultiBatchCleanupSink(remainingBatches: 12)
+        let indexer = FileSearchBackgroundIndexer(sink: sink, rootProvider: { _ in .init(roots: []) },
+            activityGate: .init(), configuration: indexingTestConfiguration)
+        let event = await indexer.run(mode: .incremental, trigger: .fileEvents)
+        XCTAssertEqual(event, .noChanges)
+        let afterEvent = await sink.orphanCleanupCallCount()
+        XCTAssertEqual(afterEvent, 0)
+        let scheduled = await indexer.run(mode: .incremental, trigger: .scheduled)
+        XCTAssertEqual(scheduled, .noChanges)
+        let afterSchedule = await sink.orphanCleanupCallCount()
+        XCTAssertEqual(afterSchedule, 4)
+    }
+
+    func testIndexStatisticsDoNotTriggerAnotherScanOfPreferences() {
+        let path = FileSearchEventStream.preferencesPath
+        let root = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let other = root.appendingPathComponent("other.plist")
+        let changes = FileSearchEventStream.changedURLs([
+            .init(path: path, flags: 0, id: 1),
+            .init(path: path + ".tmp", flags: 0, id: 2),
+            .init(path: other.path, flags: 0, id: 3)
+        ], roots: [.init(url: root, scope: .files)], policy: .init(paths: []))
+        XCTAssertEqual(changes.map(\.path), [other.path])
+    }
+
+    func testOnlyExplicitInvalidationsEscalateDirectoryEvents() {
+        let root = URL(fileURLWithPath: "/Users/Fixture", isDirectory: true)
+        let roots = [FileSearchBackgroundRoot(url: root, scope: .files)]
+        let leaf = root.appendingPathComponent("Edited.swift")
+        let events: [FileSearchFileEvent] = [
+            .init(path: root.path, flags: FSEventStreamEventFlags(kFSEventStreamEventFlagItemInodeMetaMod), id: 1),
+            .init(path: root.path, flags: FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified |
+                kFSEventStreamEventFlagItemIsDir), id: 2),
+            .init(path: leaf.path, flags: FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified), id: 3)
+        ]
+        let paths = FileSearchEventStream.changedURLs(events, roots: roots, policy: .init(paths: []))
+        XCTAssertEqual(paths.map(\.path), [leaf.path])
+        for flag in [kFSEventStreamEventFlagMustScanSubDirs, kFSEventStreamEventFlagRootChanged,
+                     kFSEventStreamEventFlagKernelDropped, kFSEventStreamEventFlagUserDropped] {
+            let recovery = FileSearchEventStream.changedURLs(
+                [.init(path: root.path, flags: FSEventStreamEventFlags(flag), id: 4)],
+                roots: roots, policy: .init(paths: []))
+            XCTAssertEqual(recovery.map(\.path), [root.path])
+        }
+    }
+
+    func testDirectChildCreatedDuringScanQueuesOnlyThatChild() async throws {
+        let context = makeContext()
+        defer { try? FileManager.default.removeItem(at: context.directory) }
+        let root = context.directory.appendingPathComponent("Root", isDirectory: true)
+        let child = root.appendingPathComponent("added-during-scan.txt")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let sink = ObservingBackgroundIndexSink(store: store, afterUpsert: { _ in
+            try Data().write(to: child)
+            try await store.recordFileEvents([child], cursor: 17)
+        })
+        let provider: FileSearchBackgroundRootProvider = { _ in .init(roots: [.init(url: root, scope: .files)]) }
+        let initial = FileSearchBackgroundIndexer(sink: sink, rootProvider: provider, activityGate: .init())
+        let built = await initial.run(mode: .full)
+        XCTAssertEqual(built, .completed(mode: .full, roots: 1, items: 1))
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(pending.map(\.path), [child.path])
+        let delta = FileSearchBackgroundIndexer(sink: store, rootProvider: provider, activityGate: .init())
+        let updated = await delta.run(mode: .incremental)
+        XCTAssertEqual(updated, .completed(mode: .incremental, roots: 1, items: 1))
+        let idle = await delta.run(mode: .incremental)
+        XCTAssertEqual(idle, .noChanges)
+        await store.close()
+    }
+
+    func testNewRootDoesNotPromoteAnUnrelatedLeafEvent() async throws {
+        let context = makeContext()
+        defer { try? FileManager.default.removeItem(at: context.directory) }
+        let existing = context.directory.appendingPathComponent("Existing", isDirectory: true)
+        let fresh = context.directory.appendingPathComponent("Fresh", isDirectory: true)
+        for folder in [existing, fresh] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let changed = existing.appendingPathComponent("changed.txt")
+        try Data().write(to: changed)
+        try Data().write(to: existing.appendingPathComponent("unrelated.txt"))
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: existing)
+        try await store.commitRootGeneration(token)
+        try await store.markDirty(changed)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: existing, scope: .files), .init(url: fresh, scope: .files)])
+        }, activityGate: .init())
+        let outcome = await indexer.run(mode: .incremental)
+        XCTAssertEqual(outcome, .completed(mode: .incremental, roots: 2, items: 2))
+        let other = try await store.query(.init(query: "unrelated.txt"))
+        XCTAssertTrue(other.results.isEmpty)
+        let serial = try indexScalar("SELECT int_value FROM index_state WHERE key = 'scan_serial'", at: context.databaseURL)
+        XCTAssertEqual(Int64(serial), token.generation + 1, "Only the new root should allocate a staging generation")
+        await store.close()
+    }
+
+    func testInterruptedScanReopensAtCommittedBatchAndPreservesLaterEvents() async throws {
+        let context = makeContext()
+        defer { try? FileManager.default.removeItem(at: context.directory) }
+        let root = context.directory.appendingPathComponent("Root", isDirectory: true)
+        let group = root.appendingPathComponent("Group", isDirectory: true)
+        try FileManager.default.createDirectory(at: group, withIntermediateDirectories: true)
+        for n in 0..<95 { try Data().write(to: group.appendingPathComponent("file-\(n).txt")) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([item(path: root.appendingPathComponent("previous.txt").path,
+                                     name: "previous.txt", kind: .file)], in: old)
+        try await store.commitRootGeneration(old)
+        try await store.markDirty(root)
+        let provider: FileSearchBackgroundRootProvider = { _ in .init(roots: [.init(url: root, scope: .files)]) }
+        let first = ObservingBackgroundIndexSink(store: store, afterUpsert: { _ in throw CancellationError() })
+        let config = FileSearchBackgroundIndexerConfiguration(initialMicroBatchSize: 32)
+        let indexer = FileSearchBackgroundIndexer(sink: first, rootProvider: provider,
+            activityGate: .init(), configuration: config)
+        let interrupted = await indexer.run(mode: .incremental)
+        XCTAssertEqual(interrupted, .deferred)
+        let saved = try await store.checkpoint(forRoot: root.path)
+        XCTAssertEqual(saved?.indexed, 32)
+        let previous = try await store.query(.init(query: "previous.txt"))
+        let staged = try await store.query(.init(query: "file-0.txt"))
+        XCTAssertEqual(previous.results.count, 1)
+        XCTAssertTrue(staged.results.isEmpty)
+        await store.close()
+
+        let reopened = FileSearchIndexStore(databaseURL: context.databaseURL)
+        try await reopened.reconcileRoots(retaining: [root])
+        let later = group.appendingPathComponent("a-later.txt")
+        try Data().write(to: later)
+        try await reopened.recordFileEvents([later], cursor: 42)
+        let reloaded = try await reopened.checkpoint(forRoot: root.path)
+        XCTAssertEqual(reloaded?.token, saved?.token)
+        XCTAssertTrue(reloaded?.lastPath.hasPrefix(root.path + "/") == true, "unexpected cursor under \(reloaded?.lastPath ?? "none")")
+        let second = ObservingBackgroundIndexSink(store: reopened)
+        let retry = FileSearchBackgroundIndexer(sink: second, rootProvider: provider, activityGate: .init(), configuration: config)
+        let result = await retry.run(mode: .incremental)
+        XCTAssertEqual(result, .completed(mode: .incremental, roots: 1, items: 97))
+        let batches = await second.upsertBatchSizes()
+        XCTAssertEqual(batches.reduce(0, +), 97 - 32, "a completed batch must never be written twice")
+        let pending = try await reopened.dirtyPaths()
+        XCTAssertEqual(pending.map(\.path), [later.path])
+        let cleared = try await reopened.checkpoint(forRoot: root.path)
+        XCTAssertNil(cleared)
+        let delta = await retry.run(mode: .incremental)
+        XCTAssertEqual(delta, .completed(mode: .incremental, roots: 1, items: 1))
+        let total = try await reopened.committedItemCount()
+        XCTAssertEqual(total, 98)
+        await reopened.close()
+    }
+
+    func testNewRootInvalidationSupersedesCheckpointButNotActiveGeneration() async throws {
+        let context = makeContext()
+        let root = context.directory.appendingPathComponent("Dirty", isDirectory: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let active = try await store.beginRootGeneration(rootURL: root)
+        let old = item(path: root.path + "/old", name: "old", kind: .file)
+        try await store.upsert([old], in: active)
+        try await store.commitRootGeneration(active)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        let saved = FileSearchScanCheckpoint(
+            token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: old.id, descend: false,
+            indexed: 1, statistics: .init(indexedFiles: 1)
+        )
+        try await store.upsert([old], in: token, checkpoint: saved)
+        let ready = try await store.checkpoint(forRoot: root.path)
+        XCTAssertEqual(ready?.token, token)
+        try await store.recordFileEvents([root], cursor: 220)
+        let invalidated = try await store.checkpoint(forRoot: root.path)
+        XCTAssertNil(invalidated)
+        let visible = try await store.query(.init(query: "old"))
+        XCTAssertEqual(visible.results.map(\.item.id), [old.id])
+        await store.close()
+    }
+
+    func testFileMetadataRefreshDoesNotConsumeANewerEventOrChangeCounts() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let url = root.appendingPathComponent("status.txt")
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let active = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([item(path: url.path, name: "status.txt", kind: .file)], in: active)
+        try await store.commitRootGeneration(active)
+        try await store.markDirty(url)
+        let initial = try await store.dirtyRevision(for: url.path)
+        let cutoff = try XCTUnwrap(initial)
+        try await store.markDirty(url)
+        let fresh = FileSearchItem(url: url, displayName: "status.txt", kind: .file,
+                                   typeDescription: "Text", isHidden: false, fileSize: 777)
+        let updated = try await store.refreshFile(fresh, under: root.path, through: cutoff)
+        XCTAssertTrue(updated)
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(pending.map(\.path), [url.path])
+        let found = try await store.query(.init(query: "status"))
+        XCTAssertEqual(found.results.first?.item.fileSize, 777)
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, 1)
+        let different = item(path: url.path, name: "localized name", kind: .file)
+        let fallback = try await store.refreshFile(different, under: root.path, through: cutoff)
+        XCTAssertFalse(fallback)
+        await store.close()
+    }
+
+    func testUnchangedFileAcknowledgesOnlyItsRevisionWithoutUpdatingEntries() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let url = root.appendingPathComponent("stable.txt")
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        let file = item(path: url.path, name: "stable.txt", kind: .file)
+        try await store.upsert([file], in: token)
+        try await store.commitRootGeneration(token)
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        let forbid = """
+            CREATE TRIGGER forbid_update BEFORE UPDATE ON entries
+            BEGIN SELECT RAISE(ABORT, 'unexpected metadata write'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(writer, forbid, nil, nil, nil), SQLITE_OK)
+        try await store.markDirty(url)
+        let first = try await store.dirtyRevision(for: url.path)
+        try await store.markDirty(url)
+        let last = try await store.dirtyRevision(for: url.path)
+        let replay = try await store.refreshFile(file, under: root.path, through: XCTUnwrap(first))
+        let pending = try await store.dirtyRevision(for: url.path)
+        XCTAssertTrue(replay)
+        XCTAssertEqual(pending, last)
+        let acknowledged = try await store.refreshFile(file, under: root.path, through: XCTUnwrap(last))
+        let remaining = try await store.dirtyPaths()
+        XCTAssertTrue(acknowledged)
+        XCTAssertTrue(remaining.isEmpty)
+        await store.close()
+    }
+
+    func testTransientFileDoesNotAllocateAStagingGeneration() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(token)
+        let url = root.appendingPathComponent("vanished.tmp")
+        try await store.recordFileEvents([url], cursor: 1)
+        let revision = try await store.dirtyRevision(for: url.path)
+        try await store.recordFileEvents([url], cursor: 2)
+        let replay = try await store.acknowledgeMissingPath(url.path, under: root.path, through: XCTUnwrap(revision))
+        let newer = try await store.dirtyRevision(for: url.path)
+        XCTAssertTrue(replay)
+        XCTAssertGreaterThan(try XCTUnwrap(newer), try XCTUnwrap(revision))
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), configuration: indexingTestConfiguration)
+        let result = await indexer.run(mode: .incremental)
+        XCTAssertEqual(result, .completed(mode: .incremental, roots: 1, items: 0))
+        let pending = try await store.dirtyPaths()
+        XCTAssertTrue(pending.isEmpty)
+        let serial = try indexScalar("SELECT int_value FROM index_state WHERE key = 'scan_serial'", at: context.databaseURL)
+        XCTAssertEqual(Int64(serial), token.generation)
+        await store.close()
+    }
+
+    func testMissingPathFastPathRejectsCommittedSubtreeOrActiveScan() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        let parent = root.appendingPathComponent("parent")
+        let file = parent.appendingPathComponent("nested")
+        let other = root.appendingPathComponent("vanished.tmp")
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([item(path: file.path, name: "nested", kind: .file)], in: token)
+        try await store.commitRootGeneration(token)
+        try await store.recordFileEvents([parent, file, other], cursor: 12)
+        let event = try await store.dirtyRevision(for: parent.path)
+        let cutoff = try XCTUnwrap(event)
+        let subtree = try await store.acknowledgeMissingPath(parent.path, under: root.path, through: cutoff)
+        XCTAssertFalse(subtree)
+        let invalid = try await store.acknowledgeMissingPath(file.path, under: root.path, through: .max)
+        XCTAssertFalse(invalid)
+        let staging = try await store.beginComparison(rootURL: root)
+        for target in [file, other] {
+            let handled = try await store.acknowledgeMissingPath(target.path, under: root.path, through: cutoff)
+            XCTAssertFalse(handled)
+        }
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(Set(pending.map(\.path)), [parent.path, file.path, other.path])
+        try await store.abortRootGeneration(staging)
+        await store.close()
+    }
+
+    func testDirectDeletionHonorsNewerEventsAndDoesNotRemoveFolders() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        let folder = root.appendingPathComponent("dir")
+        let file = root.appendingPathComponent("removed.txt")
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([item(path: folder.path, name: "dir", kind: .folder),
+                                item(path: file.path, name: "removed.txt", kind: .file)], in: old)
+        try await store.commitRootGeneration(old)
+        try await store.recordFileEvents([file, folder], cursor: 3)
+        let initial = try await store.dirtyRevision(for: file.path)
+        let cutoff = try XCTUnwrap(initial)
+        let rejected = try await store.acknowledgeMissingPath(folder.path, under: root.path, through: cutoff)
+        XCTAssertFalse(rejected)
+        try await store.recordFileEvents([file], cursor: 4)
+        let stale = try await store.acknowledgeMissingPath(file.path, under: root.path, through: cutoff)
+        XCTAssertTrue(stale)
+        let unchanged = try await store.metadata()
+        XCTAssertEqual(unchanged.statistics.indexedFiles, 1)
+        let latest = try await store.dirtyRevision(for: file.path)
+        XCTAssertGreaterThan(try XCTUnwrap(latest), cutoff)
+        let removed = try await store.acknowledgeMissingPath(file.path, under: root.path, through: XCTUnwrap(latest))
+        XCTAssertTrue(removed)
+        let current = try await store.metadata()
+        XCTAssertEqual(current.statistics.indexedFiles, 0)
+        XCTAssertEqual(current.statistics.indexedFolders, 1)
+        let result = try await store.query(.init(query: "removed"))
+        XCTAssertTrue(result.results.isEmpty)
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(pending.map(\.path), [folder.path])
+        await store.close()
+    }
+
+    func testNewRegularFileIsSearchableWithoutAStagingGeneration() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(token)
+        let url = root.appendingPathComponent("directly-added.txt")
+        try Data("new".utf8).write(to: url)
+        try await store.markDirty(url)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), configuration: indexingTestConfiguration)
+        let result = await indexer.run(mode: .incremental)
+        XCTAssertEqual(result, .completed(mode: .incremental, roots: 1, items: 1))
+        let serial = try indexScalar("SELECT int_value FROM index_state WHERE key = 'scan_serial'", at: context.databaseURL)
+        XCTAssertEqual(Int64(serial), token.generation)
+        let found = try await store.query(.init(query: "directly-added"))
+        XCTAssertEqual(found.results.map(\.item.id), [url.path])
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, 1)
+        let pending = try await store.dirtyPaths()
+        XCTAssertTrue(pending.isEmpty)
+        await store.close()
+    }
+
+    func testDirectInsertGuardsCapacityGenerationAndEventCutoff() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        let parent = item(path: root.path + "/parent", name: "parent", kind: .file)
+        let child = item(path: parent.id + "/child", name: "child", kind: .file)
+        try await store.upsert([child], in: token)
+        try await store.commitRootGeneration(token)
+        let file = item(path: root.path + "/new", name: "new", kind: .file)
+        let folder = item(path: root.path + "/folder", name: "folder", kind: .folder)
+        try await store.recordFileEvents([parent.url, child.url, file.url, folder.url], cursor: 21)
+        let observed = try await store.dirtyRevision(for: file.id)
+        let cutoff = try XCTUnwrap(observed)
+        for target in [parent, child, folder] {
+            let accepted = try await store.insertNewFile(target, under: root.path, through: cutoff, maximumIndexedItems: 2)
+            XCTAssertFalse(accepted)
+        }
+        let atCapacity = try await store.insertNewFile(file, under: root.path, through: cutoff, maximumIndexedItems: 1)
+        XCTAssertFalse(atCapacity)
+        let staging = try await store.beginComparison(rootURL: root)
+        let busy = try await store.insertNewFile(file, under: root.path, through: cutoff, maximumIndexedItems: 2)
+        XCTAssertFalse(busy)
+        try await store.abortRootGeneration(staging)
+        try await store.markDirty(file.url)
+        let inserted = try await store.insertNewFile(file, under: root.path, through: cutoff, maximumIndexedItems: 2)
+        XCTAssertTrue(inserted)
+        let pending = try await store.dirtyRevision(for: file.id)
+        XCTAssertGreaterThan(try XCTUnwrap(pending), cutoff)
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, 2)
+        await store.close()
+    }
+
+    func testSubtreeStatisticsAndPrefixBoundariesWithoutGenerationRecount() async throws {
+        let context = makeContext()
+        let path = context.directory.path + "/A_%"
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: context.directory)
+        try await store.upsert([
+            item(path: path, name: "parent", kind: .folder),
+            item(path: path + "/nested/file", name: "nested", kind: .file),
+            item(path: path + ".swift", name: "neighbor", kind: .file),
+            item(path: path + "-other", name: "neighbor2", kind: .folder)
+        ], in: old)
+        try await store.commitRootGeneration(old)
+        let oldCount = try await store.committedItemCount(under: path, rootPath: old.rootPath)
+        XCTAssertEqual(oldCount, 2)
+        let replacement = try await store.beginRootGeneration(rootURL: context.directory)
+        try await store.upsert([item(path: path, name: "Example", kind: .application)], in: replacement)
+        try await store.commitSubtreeGeneration(replacement, path: path)
+        let counts = try await store.metadata().statistics
+        XCTAssertEqual(counts.indexedApplications, 1)
+        XCTAssertEqual(counts.indexedFolders, 1)
+        XCTAssertEqual(counts.indexedFiles, 1)
+        let neighbors = try await store.query(.init(query: "neighbor"))
+        XCTAssertEqual(neighbors.results.count, 2)
+        let deleted = try await store.beginRootGeneration(rootURL: context.directory)
+        try await store.commitSubtreeGeneration(deleted, path: path)
+        let remaining = try await store.committedItemCount()
+        XCTAssertEqual(remaining, 2)
+        await store.close()
+    }
+
+    func testWalkerSkipsLinksAndNestedRootsAndRefreshesChangedFile() async throws {
+        let context = makeContext()
+        let root = context.directory.appendingPathComponent("Parent", isDirectory: true)
+        let child = root.appendingPathComponent("Nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("loop"), withDestinationURL: root)
+        let leaf = root.appendingPathComponent("Version.txt")
+        try Data("one".utf8).write(to: leaf)
+        try Data().write(to: child.appendingPathComponent("separate.txt"))
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files), .init(url: child, scope: .files)])
+        }, activityGate: .init())
+        let initial = await indexer.run(mode: .full, resourceProfile: .fast)
+        XCTAssertEqual(initial, .completed(mode: .full, roots: 2, items: 4))
+        try Data("longer".utf8).write(to: leaf)
+        try await store.markDirty(root)
+        let refreshed = await indexer.run(mode: .incremental)
+        XCTAssertEqual(refreshed, .completed(mode: .incremental, roots: 1, items: 2))
+        let result = try await store.query(.init(query: "Version.txt"))
+        XCTAssertEqual(result.results.first?.item.fileSize, 6)
+        let stillSeparate = try await store.query(.init(query: "separate.txt"))
+        XCTAssertEqual(stillSeparate.results.count, 1)
+        await store.close()
+    }
+
+    func testDevelopmentCacheRuleIsOptInAndUsesComponentBoundaries() {
+        let disabled = FileSearchExclusionPolicy(paths: [])
+        let enabled = FileSearchExclusionPolicy(paths: ["/Users/demo/explicit"], excludeDevelopmentCaches: true)
+        for pattern in FileSearchExclusionPolicy.cacheDirectories {
+            let path = "/Users/demo" + pattern
+            XCTAssertFalse(disabled.excludes(path: path))
+            XCTAssertTrue(enabled.excludes(path: path))
+            XCTAssertTrue(enabled.excludes(path: path + "/metadata/file"))
+            XCTAssertFalse(enabled.excludes(path: path + "-source/file"))
+        }
+        XCTAssertFalse(enabled.excludes(path: "/Users/demo/.m2/settings.xml"))
+        XCTAssertFalse(enabled.excludes(path: "/Users/demo/.docker/config.json"))
+        XCTAssertTrue(enabled.excludes(path: "/Users/demo/explicit/a"))
+        let root = URL(fileURLWithPath: "/Users/demo", isDirectory: true)
+        let events = [FileSearchFileEvent(path: "/Users/demo/.m2/repository/a.jar",
+            flags: FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated), id: 5)]
+        let filtered = FileSearchEventStream.changedURLs(events, roots: [.init(url: root, scope: .files)], policy: enabled)
+        XCTAssertTrue(filtered.isEmpty)
+    }
+
     func testDefaultIndexCapacityIsOneMillionItems() {
         XCTAssertEqual(FileSearchBackgroundIndexerConfiguration().maximumIndexedItems, 1_000_000)
         XCTAssertEqual(FileSearchBackgroundIndexerConfiguration.standard.maximumIndexedItems, 1_000_000)
@@ -260,6 +1088,122 @@ final class FileSearchTests: XCTestCase {
         XCTAssertEqual(dirty.map(\.path), [path.path])
         XCTAssertEqual(cursor, 11)
         XCTAssertEqual(count, 2)
+        await store.close()
+    }
+
+    func testLargeEventBatchCoalescesByOwnerAndKeepsApplicationPriority() {
+        let root = URL(fileURLWithPath: "/Users/Example", isDirectory: true)
+        let nested = root.appendingPathComponent("Projects", isDirectory: true)
+        let roots: [FileSearchBackgroundRoot] = [
+            .init(url: root, scope: .files, priority: 30),
+            .init(url: nested, scope: .files, priority: 1)
+        ]
+        let flags = FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified)
+        var events: [FileSearchFileEvent] = []
+        for i in 0..<512 {
+            let path = nested.appendingPathComponent("A/file-\(i).swift").path
+            events.append(.init(path: path, flags: flags, id: UInt64(i)))
+            events.append(.init(path: path, flags: flags, id: UInt64(i + 512)))
+        }
+        for path in ["Packages/New.APP/Contents/Resources/Info", "Packages", "Packages/Sub",
+                     "Packages-other/Keep", "Projects/A", "Projects/A-Other/Keep", "Projects/A/File.txt"] {
+            events.append(.init(path: root.path + "/" + path, flags: flags, id: UInt64(events.count)))
+        }
+        let result = FileSearchEventStream.changedURLs(events, roots: roots, policy: .init(paths: []))
+        XCTAssertEqual(result.map(\.path), ["Packages", "Projects/A", "Projects/A-Other/Keep", "Packages-other/Keep"]
+            .map { root.path + "/" + $0 })
+        let wide = FileSearchEventStream.changedURLs(Array(events.prefix(1024)), roots: roots, policy: .init(paths: []))
+        XCTAssertEqual(wide.count, 512)
+        XCTAssertEqual(Set(wide.map(\.path)), Set(events.prefix(1024).map(\.path)))
+    }
+
+    func testEventFilteringDoesNotLoseStructuralUpdatesOrExplicitNestedGrants() {
+        let root = URL(fileURLWithPath: "/Users/Fixture", isDirectory: true)
+        let nested = root.appendingPathComponent("Library/Containers/com.example", isDirectory: true)
+        let roots: [FileSearchBackgroundRoot] = [
+            .init(url: root, scope: .files), .init(url: nested, scope: .files)
+        ]
+        let changed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified)
+        let forced = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+        let events: [FileSearchFileEvent] = [
+            .init(path: root.path, flags: changed, id: 1),
+            .init(path: root.path, flags: forced, id: 2),
+            .init(path: nested.path + "/keep.swift", flags: changed, id: 3),
+            .init(path: nested.path + "/.git/lfs/objects/3", flags: changed, id: 4),
+            .init(path: nested.path + "/Library/Group Containers/private", flags: changed, id: 5),
+            .init(path: nested.path + "/.build/temporary", flags: changed, id: 6),
+            .init(path: nested.path + "/.git/objects-extra/file", flags: changed, id: 7),
+            .init(path: nested.path + "/source.appx/Info", flags: changed, id: 8)
+        ]
+        let paths = FileSearchEventStream.changedURLs(events, roots: roots, policy: .init(paths: []))
+        XCTAssertEqual(Set(paths.map(\.path)), [root.path, events[2].path, events[6].path, events[7].path])
+    }
+
+    func testFullComparisonKeepsEscapedAndHiddenPathsDistinct() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let nested = root.appendingPathComponent(".隐私 #? 100%", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let files = ["file%2Fname.txt", "file#name.txt", "file?name.txt", "file-é-🧩.txt"].map {
+            nested.appendingPathComponent($0)
+        }
+        for file in files { try Data("old".utf8).write(to: file) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(requiredIdleDuration: 0), configuration: indexingTestConfiguration)
+        for _ in 0..<2 {
+            let pass = await indexer.run(mode: .full)
+            XCTAssertEqual(pass, .completed(mode: .full, roots: 1, items: 6))
+            let result = try await store.query(.init(query: "file", includeHidden: true))
+            let entries = result.results.map(\.item).filter { $0.kind == .file }
+            XCTAssertEqual(Set(entries.map(\.id)), Set(files.map { $0.standardizedFileURL.path }))
+            XCTAssertTrue(entries.allSatisfy { $0.isHidden && $0.id == $0.url.standardizedFileURL.path })
+        }
+        try Data("changed".utf8).write(to: files[0])
+        try FileManager.default.removeItem(at: files[1])
+        let pass = await indexer.run(mode: .full)
+        XCTAssertEqual(pass, .completed(mode: .full, roots: 1, items: 5))
+        let result = try await store.query(.init(query: "file", includeHidden: true))
+        let entries = result.results.map(\.item)
+        XCTAssertEqual(entries.first { $0.id == files[0].path }?.fileSize, 7)
+        XCTAssertNil(entries.first { $0.id == files[1].path })
+        await store.close()
+    }
+
+    func testComparisonRebindsNullableMetadataAndKeepsLatestRow() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func document(_ name: String, size: Int64?, hidden: Bool = false) -> FileSearchItem {
+            .init(url: root.appendingPathComponent(name), displayName: name, kind: .file,
+                typeDescription: "Text", isHidden: hidden, fileSize: size,
+                createdAt: size == nil ? nil : stamp, modifiedAt: stamp, lastOpenedAt: hidden ? stamp : nil)
+        }
+        let a = document("unit-a", size: 2)
+        let b = document("unit-b", size: nil)
+        let c = document("unit-c", size: 0)
+        let first = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([a,b,c], in: first)
+        try await store.commitRootGeneration(first)
+        let labels = try await store.cachedLabels(for: [a.id,b.id,c.id], root: root.path)
+        XCTAssertEqual(labels.count, 3)
+        XCTAssertEqual(labels[0]?.created, stamp.timeIntervalSince1970)
+        XCTAssertNil(labels[1])
+        XCTAssertEqual(labels[2]?.size, 0)
+        let delta = try await store.beginComparison(rootURL: root)
+        try await store.upsert([a, b, c, document("unit-a", size: nil, hidden: true),
+                                document("unit-b", size: 10), c], in: delta)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_retained", at: context.databaseURL), 1)
+        try await store.commitRootGeneration(delta)
+        let result = try await store.query(.init(query: "unit", includeHidden: true))
+        let items = Dictionary(uniqueKeysWithValues: result.results.map { ($0.item.id, $0.item) })
+        XCTAssertEqual(items.count, 3)
+        XCTAssertNil(items[a.id]?.fileSize)
+        XCTAssertEqual(items[a.id]?.lastOpenedAt, stamp)
+        XCTAssertEqual(items[b.id]?.fileSize, 10)
+        XCTAssertEqual(items[c.id]?.fileSize, 0)
         await store.close()
     }
 
@@ -674,6 +1618,22 @@ final class FileSearchTests: XCTestCase {
         XCTAssertTrue(names.aliases.contains("Calculator"))
     }
 
+    func testOptimizedIndexKeysMatchOriginalNormalizationAndWordBoundaries() {
+        let ascii = String(decoding: Array(UInt8(0)...UInt8(127)), as: UTF8.self)
+        let ordinaryASCII = ascii.replacingOccurrences(of: "I", with: "")
+        for name in [ascii, ordinaryASCII, "NOTES_42/SQL-code-v2.txt", "HTTPServerV2URL.txt", "HelloWorld.app", "I-İ.ı", "Ｗｉｄｔｈ１２", " A../Résumé  ",
+                     "\t", "A.0_T-1X", "Zebra 42.txt", "目录/文 件", "notes-\(ascii).txt"] {
+            let expected = name
+                .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+                .lowercased()
+                .replacingOccurrences(of: "[^\\p{L}\\p{N}._-]+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTAssertEqual(FileSearchMatcher.normalize(name), expected)
+            let result = FileSearchPreparedItem(item: item(path: "/tmp/item", name: name, kind: .file))
+            XCTAssertEqual(result.wordInitials, FileSearchMatcher.wordInitials(name))
+        }
+    }
+
     func testEnglishFuzzyQueryMatchesWordInitials() {
         let code = prepared(name: "Visual Studio Code", kind: .application)
 
@@ -1035,7 +1995,7 @@ final class FileSearchTests: XCTestCase {
         let context = makeContext()
         defer { try? FileManager.default.removeItem(at: context.directory) }
         _ = try await context.service.indexMetadata()
-        try seedLargeCommittedIndex(at: context.databaseURL, itemCount: 40_000)
+        try seedLargeCommittedIndex(at: context.databaseURL, itemCount: 120_000)
         let store = FileSearchIndexStore(
             databaseURL: context.databaseURL,
             queryTimeLimit: 1
@@ -1090,6 +2050,50 @@ final class FileSearchTests: XCTestCase {
         )
     }
 
+    func testLiteralAndEmptyPagesSurviveTightQueryBudget() async throws {
+        let context = makeContext()
+        defer { try? FileManager.default.removeItem(at: context.directory) }
+        _ = try await context.service.indexMetadata()
+        try seedLargeCommittedIndex(at: context.databaseURL, itemCount: 40_000)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL, queryTimeLimit: 0.02)
+        let middle = try await store.query(FileSearchRequest(query: "039997", category: .files))
+        XCTAssertEqual(middle.results.map(\.item.displayName), ["document-039997.txt"])
+        let initial = try await store.query(FileSearchRequest(query: "", category: .files, limit: 20))
+        XCTAssertEqual(initial.results.count, 20)
+        XCTAssertFalse(initial.isQueryPartial)
+        await store.close()
+        await context.service.shutdown()
+    }
+
+    func testIndexedCandidatesRespectVisibilityGenerationAndLiteralUnderscores() async throws {
+        let context = makeContext()
+        defer { try? FileManager.default.removeItem(at: context.directory) }
+        let root = URL(fileURLWithPath: "/authorized")
+        let service = context.service
+        let generation = try await service.beginRootGeneration(rootURL: root)
+        try await service.upsert(items: [
+            item(path: "/authorized/.hidden", name: ".a_x", kind: .file),
+            item(path: "/authorized/visible", name: "file-a_x", kind: .file),
+            item(path: "/authorized/other", name: "file-abx", kind: .file),
+            item(path: "/authorized/translated", name: "Alpha", kind: .application, searchAliases: ["中文"])
+        ], generation: generation)
+        try await service.commitRootGeneration(generation)
+        let next = try await service.beginRootGeneration(rootURL: root)
+        try await service.upsert(items: [
+            item(path: "/authorized/staged", name: "draft-a_x", kind: .file)
+        ], generation: next)
+
+        let middle = await service.currentSnapshot(for: FileSearchRequest(query: "a_x"))
+        XCTAssertEqual(middle.results.map(\.item.displayName), ["file-a_x"])
+        let hidden = await service.currentSnapshot(for: FileSearchRequest(query: "a_x", includeHidden: true))
+        XCTAssertEqual(Set(hidden.results.map(\.item.displayName)), [".a_x", "file-a_x"])
+        let page = await service.currentSnapshot(for: FileSearchRequest(query: "", category: .files))
+        XCTAssertEqual(Set(page.results.map(\.item.displayName)), ["file-a_x", "file-abx"])
+        let alias = await service.currentSnapshot(for: FileSearchRequest(query: "中"))
+        XCTAssertEqual(alias.results.map(\.item.displayName), ["Alpha"])
+        await service.shutdown()
+    }
+
     func testLargeIndexKeepsNameMatchesWhenFuzzyScanTimesOut() async throws {
         let context = makeContext()
         defer { try? FileManager.default.removeItem(at: context.directory) }
@@ -1116,7 +2120,9 @@ final class FileSearchTests: XCTestCase {
         let context = makeContext()
         defer { try? FileManager.default.removeItem(at: context.directory) }
         _ = try await context.service.indexMetadata()
-        try seedLargeCommittedIndex(at: context.databaseURL, itemCount: 40_000)
+        // The indexed name pass and reduced fuzzy predicates can complete
+        // 40k rows inside the 20 ms deadline. Keep the timeout path exercised.
+        try seedLargeCommittedIndex(at: context.databaseURL, itemCount: 150_000)
         let store = FileSearchIndexStore(databaseURL: context.databaseURL, queryTimeLimit: 0.02)
         let service = FileSearchService(store: store)
         let provider = FileSearchPanelProvider(service: service)
@@ -1653,6 +2659,21 @@ final class FileSearchTests: XCTestCase {
         XCTAssertEqual(configuration.cacheSize, -16_384, "negative cache_size is KiB")
     }
 
+    func testWriterSpillsDirtyPagesWithinCacheBudgetOnCreationAndReopen() async throws {
+        let context = makeContext()
+        for _ in 0..<2 {
+            let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+            let settings = try await store.writerStorageConfiguration()
+            XCTAssertGreaterThan(settings.pageSize, 0)
+            XCTAssertGreaterThan(settings.spillPages, 0, "Dirty page spilling must remain enabled")
+            XCTAssertLessThanOrEqual(
+                settings.spillPages * settings.pageSize, -settings.cacheSize * 1024,
+                "The effective spill threshold must follow the writer's KiB budget"
+            )
+            await store.close()
+        }
+    }
+
     func testMetadataReflectsCommittedStatisticsNotStagingRows() async throws {
         let context = makeContext()
         defer { try? FileManager.default.removeItem(at: context.directory) }
@@ -1852,6 +2873,9 @@ final class FileSearchTests: XCTestCase {
         XCTAssertEqual(indexer.userIdleDuration, 0)
         XCTAssertLessThan(indexer.targetCPUFraction, 0.01)
         XCTAssertEqual(indexer.initialTargetCPUFraction, 0.20)
+        XCTAssertEqual(indexer.recoveryTargetCPUFraction, 0.095, accuracy: 0.0001)
+        XCTAssertGreaterThan(indexer.recoveryTargetCPUFraction, indexer.targetCPUFraction)
+        XCTAssertLessThan(indexer.recoveryTargetCPUFraction, indexer.initialTargetCPUFraction)
         XCTAssertEqual(indexer.initialMicroBatchSize, 128)
         XCTAssertGreaterThan(indexer.initialMicroBatchSize, indexer.microBatchSize)
         XCTAssertGreaterThan(
@@ -2119,7 +3143,332 @@ final class FileSearchTests: XCTestCase {
         XCTAssertNil(progress)
     }
 
-    func testTraversalOnlyRecoversFromDescendantPermissionAndRemovalErrors() {
+    func testDeviceFSInvalidArgumentIsLocalOnlyForVirtualDescendants() {
+        let home = URL(fileURLWithPath: "/Users/fixture", isDirectory: true)
+        let child = home.appendingPathComponent("Library/Developer/CoreDevice/DeviceFS/phone.localized/DiagnosticReports")
+        let invalidArgument = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))])
+        let issues = FileSearchTraversalIssues()
+        XCTAssertTrue(issues.continueAfter(invalidArgument, at: child, root: home))
+        XCTAssertNil(issues.fatalError)
+        XCTAssertEqual(issues.distinctInaccessiblePaths, [child.path])
+        XCTAssertTrue(FileSearchTraversalIssues.isInaccessibleChange(invalidArgument, target: child, owner: home))
+        XCTAssertFalse(FileSearchTraversalIssues.isInaccessibleChange(invalidArgument, target: child, owner: child))
+        let neighbor = home.appendingPathComponent("Library/Developer/CoreDevice/DeviceFS-copy/sub")
+        XCTAssertFalse(FileSearchTraversalIssues().continueAfter(invalidArgument, at: neighbor, root: home))
+        XCTAssertFalse(FileSearchTraversalIssues().continueAfter(invalidArgument, at: child, root: child))
+        let ioError = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))])
+        XCTAssertFalse(FileSearchTraversalIssues.isInaccessibleChange(ioError, target: child, owner: home))
+        XCTAssertFalse(FileSearchTraversalIssues().continueAfter(ioError, at: child, root: home))
+    }
+
+    func testInaccessibleChangePreservesOldRowsAndRetriesOnlyThatSubtree() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let denied = root.appendingPathComponent("A-Denied", isDirectory: true)
+        let old = denied.appendingPathComponent("retained.txt")
+        let sibling = root.appendingPathComponent("healthy.txt")
+        let manager = FileManager.default
+        try manager.createDirectory(at: denied, withIntermediateDirectories: true)
+        try Data().write(to: old)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let tracker = FileSearchInitialIndexProgressTracker()
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(requiredIdleDuration: 0), configuration: indexingTestConfiguration,
+           initialIndexProgress: tracker)
+        let full = await indexer.run(mode: .full)
+        XCTAssertEqual(full, .completed(mode: .full, roots: 1, items: 3))
+        try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: denied.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: denied.path) }
+        guard !manager.isReadableFile(atPath: denied.path) else { throw XCTSkip("runner can read restricted folders") }
+        try Data().write(to: sibling)
+        try await store.markDirty(denied)
+        try await store.markDirty(sibling)
+        let delta = await indexer.run(mode: .incremental, trigger: .fileEvents)
+        XCTAssertEqual(delta, .completed(mode: .incremental, roots: 1, items: 1))
+        let progress = await tracker.snapshot()
+        XCTAssertNil(progress)
+        let retained = try await store.query(.init(query: "retained.txt"))
+        let updated = try await store.query(.init(query: "healthy.txt"))
+        let queued = try await store.dirtyPaths()
+        let ready = try await store.readyDirtyPaths(limit: 10)
+        let metadata = try await store.metadata()
+        XCTAssertEqual(retained.results.count, 1)
+        XCTAssertEqual(updated.results.count, 1)
+        XCTAssertEqual(queued.map(\.path), [denied.path])
+        XCTAssertTrue(ready.isEmpty)
+        XCTAssertEqual(metadata.indexingRootCount, 0)
+        try await store.deferRetry(denied, now: Date(timeIntervalSinceNow: -86_500))
+        let onlyDenied = await indexer.run(mode: .incremental)
+        XCTAssertEqual(onlyDenied, .noChanges)
+        let delayed = try await store.isRetryDelayed(denied)
+        XCTAssertTrue(delayed)
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: denied.path)
+        try manager.removeItem(at: old)
+        try Data().write(to: denied.appendingPathComponent("restored.txt"))
+        try await store.deferRetry(denied, now: Date(timeIntervalSinceNow: -86_500))
+        let recovered = await indexer.run(mode: .incremental)
+        XCTAssertEqual(recovered, .completed(mode: .incremental, roots: 1, items: 2))
+        let restored = try await store.query(.init(query: "restored.txt"))
+        let removed = try await store.query(.init(query: "retained.txt"))
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(restored.results.count, 1)
+        XCTAssertTrue(removed.results.isEmpty)
+        XCTAssertTrue(pending.isEmpty)
+        await store.close()
+    }
+
+    func testPriorityAppChangeResumesFullPassWithoutRevisitingCommittedRoots() async throws {
+        let context = makeContext()
+        let suite = "PEEK-Preemption-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let first = context.directory.appendingPathComponent("A", isDirectory: true)
+        let second = context.directory.appendingPathComponent("B", isDirectory: true)
+        for root in [first, second] {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        for i in 0..<70 { try Data().write(to: second.appendingPathComponent("sample-\(i)")) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let modes = FileSearchIndexModeRecorder()
+        let checkpoint = expectation(description: "First batch of second root")
+        let sink = ObservingBackgroundIndexSink(store: store, afterUpsert: { token in
+            if token.rootPath == second.path, await modes.recordedModes() == [.full] {
+                checkpoint.fulfill()
+                try await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        })
+        let config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        var indexing = indexingTestConfiguration
+        indexing.initialMicroBatchSize = 32
+        let coordinator = FileSearchIndexCoordinator(sink: sink, rootProvider: { mode in
+            await modes.record(mode)
+            return .init(roots: [.init(url: first, scope: .files, priority: 0),
+                                 .init(url: second, scope: .files, priority: 1)])
+        }, activityGate: .init(requiredIdleDuration: 0), indexerConfiguration: indexing,
+            coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)),
+            requestFullIndexAtStart: true)
+        await coordinator.setEventMonitoringAvailable(true)
+        await coordinator.start()
+        let initial = Task { await coordinator.runNow() }
+        await fulfillment(of: [checkpoint], timeout: 5)
+        let app = first.appendingPathComponent("Removed.app")
+        try await store.markDirty(app)
+        await coordinator.fileEventsDidArrive(applicationPaths: [app.path])
+        let interrupted = await initial.value
+        XCTAssertEqual(interrupted, .deferred)
+        let deadline = Date(timeIntervalSinceNow: 10)
+        while Date() < deadline, UserDefaults(suiteName: suite)?.double(forKey: config.lastFullIndexDefaultsKey) == 0 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await coordinator.stop()
+        let recorded = await modes.recordedModes()
+        XCTAssertEqual(recorded, [.full, .incremental, .full])
+        XCTAssertGreaterThan(UserDefaults(suiteName: suite)?.double(forKey: config.lastFullIndexDefaultsKey) ?? 0, 0)
+        let sizes = await sink.upsertBatchSizes()
+        XCTAssertEqual(sizes.reduce(0, +), 72, "Each of the two directories and 70 files is scanned once")
+        let remaining = try await store.dirtyPaths()
+        XCTAssertTrue(remaining.isEmpty)
+        let next = await coordinator.runNow()
+        XCTAssertEqual(next, .noChanges)
+        await store.close()
+    }
+
+    func testResumedFullPassRevisitsEarlierRootsAfterGrantChanges() async throws {
+        let context = makeContext()
+        let first = context.directory.appendingPathComponent("A", isDirectory: true)
+        let nested = first.appendingPathComponent("Nested", isDirectory: true)
+        let second = context.directory.appendingPathComponent("B", isDirectory: true)
+        for root in [nested, second] {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        try Data().write(to: nested.appendingPathComponent("inside.txt"))
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let modes = FileSearchIndexModeRecorder()
+        let sink = ObservingBackgroundIndexSink(store: store, beforeBegin: { url in
+            if url == second, await modes.recordedModes() == [.full] { throw CancellationError() }
+        })
+        let indexer = FileSearchBackgroundIndexer(sink: sink, rootProvider: { mode in
+            await modes.record(mode)
+            var roots = [FileSearchBackgroundRoot(url: first, scope: .files, priority: 0),
+                         FileSearchBackgroundRoot(url: second, scope: .files, priority: 1)]
+            if await modes.recordedModes().count > 1 {
+                roots.append(.init(url: nested, scope: .files, priority: 2))
+            }
+            return .init(roots: roots)
+        }, activityGate: .init(), configuration: indexingTestConfiguration)
+        let passID = UUID()
+        let initial = await indexer.run(mode: .full, fullPassID: passID)
+        XCTAssertEqual(initial, .deferred)
+        try Data().write(to: first.appendingPathComponent("newly-visible.txt"))
+        let resumed = await indexer.run(mode: .full, fullPassID: passID)
+        guard case .completed(.full, 3, _) = resumed else { return XCTFail("Unexpected result \(resumed)") }
+        let refreshed = try await store.query(.init(query: "newly-visible"))
+        XCTAssertEqual(refreshed.results.count, 1)
+        let metadata = try await store.metadata()
+        XCTAssertEqual(metadata.statistics.indexedFiles, 2)
+        await store.close()
+    }
+
+    func testOneShotRebuildOverridesPreviousFailureOnlyOnce() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let suite = "PEEK-OneShot-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let key = FileSearchIndexCoordinatorConfiguration.standard.lastFullIndexDefaultsKey + ".failedAttempt"
+        UserDefaults(suiteName: suite)?.set(Date().timeIntervalSince1970, forKey: key)
+        let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(requiredIdleDuration: 0), indexerConfiguration: indexingTestConfiguration,
+            userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)), requestFullIndexAtStart: true)
+        let rebuilt = await coordinator.runNow()
+        XCTAssertEqual(rebuilt, .completed(mode: .full, roots: 1, items: 1))
+        XCTAssertEqual(UserDefaults(suiteName: suite)?.double(forKey: key), 0)
+        let next = await coordinator.runNow()
+        XCTAssertEqual(next, .noChanges)
+        await store.close()
+    }
+
+    func testRecoveryCleanupStaysBoundedAndProtectsActiveAndStagingRows() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        let abandoned = try await store.beginRootGeneration(rootURL: root)
+        let count = FileSearchCleanup.maximumBatchSize
+        let fixtures = (0..<(count + 1)).map {
+            item(path: root.path + "/file\($0)", name: "file\($0)", kind: .file)
+        }
+        try await store.upsert(fixtures, in: abandoned)
+        try await store.abortRootGeneration(abandoned)
+        let active = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([fixtures[0]], in: active)
+        try await store.commitRootGeneration(active)
+        let staged = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([fixtures[1]], in: staged)
+        let first = try await store.purgeOrphanedEntries(limit: .max)
+        let last = try await store.purgeOrphanedEntries(limit: 256)
+        let done = try await store.purgeOrphanedEntries(limit: .max)
+        let before = try await store.query(.init(query: "file0"))
+        XCTAssertEqual(first, count)
+        XCTAssertEqual(last, 1)
+        XCTAssertEqual(done, 0)
+        XCTAssertEqual(before.results.count, 1)
+        try await store.commitRootGeneration(staged)
+        let after = try await store.query(.init(query: "file1"))
+        XCTAssertEqual(after.results.count, 1)
+        await store.close()
+    }
+
+    func testTraversalDistinguishesTemporaryChildErrorsFromUnderlyingIOFailure() {
+        let root = URL(fileURLWithPath: "/Root", isDirectory: true)
+        let child = root.appendingPathComponent("Cloud")
+        for error in [
+            NSError(domain: "NSFileProviderErrorDomain", code: -1000),
+            NSError(domain: NSPOSIXErrorDomain, code: Int(ESTALE)),
+            NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue)
+        ] {
+            let issues = FileSearchTraversalIssues()
+            XCTAssertTrue(issues.continueAfter(error, at: child, root: root))
+            XCTAssertEqual(issues.distinctInaccessiblePaths, [child.path])
+            XCTAssertFalse(issues.continueAfter(error, at: root, root: root))
+        }
+        let replaced = FileSearchTraversalIssues()
+        XCTAssertTrue(replaced.continueAfter(NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR)),
+                                              at: child, root: root))
+        XCTAssertTrue(replaced.inaccessiblePaths.isEmpty)
+        let ioError = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue,
+                              userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))])
+        XCTAssertFalse(FileSearchTraversalIssues().continueAfter(ioError, at: child, root: root))
+    }
+
+    func testRelaunchDuringPreservationCountsEachProtectedRowOnce() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let privatePath = root.path + "/Private"
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        let protected = (0..<5).map { item(path: privatePath + "/\($0)", name: "protected\($0)", kind: .file) }
+        try await store.upsert(protected, in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        let scanned = item(path: root.path, name: "Workspace", kind: .folder)
+        let saved = FileSearchScanCheckpoint(token: token, target: root.path,
+            scope: FileSearchBackgroundRootScope.files.rawValue, excludedSubtrees: [], exclusions: .init(paths: []),
+            lastPath: privatePath, descend: false, indexed: 1,
+            statistics: .init(indexedApplications: 0, indexedFiles: 0, indexedFolders: 1),
+            inaccessiblePaths: [privatePath])
+        try await store.upsert([scanned], in: token, checkpoint: saved)
+        let first = try await store.preserveCommittedEntries(under: privatePath, excluding: [],
+                                                              in: token, afterPath: nil, limit: 2)
+        XCTAssertTrue(first.hasMore)
+        await store.close()
+        let reopened = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let restored = try await reopened.checkpoint(forRoot: root.path)
+        XCTAssertEqual(restored?.indexed, 3)
+        XCTAssertEqual(restored?.statistics.indexedFiles, 2)
+        let retry = FileSearchBackgroundIndexer(sink: reopened, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), configuration: indexingTestConfiguration)
+        let result = await retry.run(mode: .incremental)
+        XCTAssertEqual(result, .completed(mode: .incremental, roots: 1, items: 6))
+        let stats = try await reopened.metadata().statistics
+        XCTAssertEqual(stats.indexedFiles, 5)
+        XCTAssertEqual(stats.inaccessibleLocations, 1)
+        let visible = try await reopened.query(.init(query: "protected"))
+        XCTAssertEqual(visible.results.count, 5)
+        await reopened.close()
+    }
+
+    func testRestrictedChildSurvivesInterruptedComparison() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let restricted = root.appendingPathComponent("A-Private", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: restricted, withIntermediateDirectories: true)
+        for i in 0..<70 { try Data().write(to: root.appendingPathComponent("visible-\(i)")) }
+        try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: restricted.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: restricted.path) }
+        guard !manager.isReadableFile(atPath: restricted.path) else {
+            throw XCTSkip("test runner can read permission-restricted directories")
+        }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([
+            item(path: restricted.path + "/hidden", name: "protected", kind: .file),
+            item(path: root.path + "/deleted", name: "deleted", kind: .file)
+        ], in: old)
+        try await store.commitRootGeneration(old)
+        let provider: FileSearchBackgroundRootProvider = { _ in .init(roots: [.init(url: root, scope: .files)]) }
+        let sink = ObservingBackgroundIndexSink(store: store, afterUpsert: { _ in throw CancellationError() })
+        let config = FileSearchBackgroundIndexerConfiguration(initialMicroBatchSize: 32)
+        let interrupted = FileSearchBackgroundIndexer(sink: sink, rootProvider: provider,
+                                                       activityGate: .init(), configuration: config)
+        let stopped = await interrupted.run(mode: .full)
+        XCTAssertEqual(stopped, .deferred)
+        let saved = try await store.checkpoint(forRoot: root.path)
+        XCTAssertEqual(saved?.inaccessiblePaths, [restricted.path])
+        XCTAssertEqual(saved?.token.reuseGeneration, old.generation)
+        await store.close()
+        let reopened = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let retry = FileSearchBackgroundIndexer(sink: reopened, rootProvider: provider,
+                                                 activityGate: .init(), configuration: config)
+        let done = await retry.run(mode: .incremental)
+        guard case .completed = done else { return XCTFail("expected a resumed comparison: \(done)") }
+        let stats = try await reopened.metadata().statistics
+        XCTAssertEqual(stats.inaccessibleLocations, 1)
+        XCTAssertEqual(stats.indexedFiles, 71)
+        let visible = try await reopened.query(.init(query: "protected"))
+        XCTAssertEqual(visible.results.count, 1)
+        let gone = try await reopened.query(.init(query: "deleted"))
+        XCTAssertTrue(gone.results.isEmpty)
+        await reopened.close()
+    }
+
+    func testTraversalRecoversFromDescendantPermissionAndRemovalErrors() {
         let root = URL(fileURLWithPath: "/TestRoot")
         let child = root.appendingPathComponent("Restricted")
         for error in [
@@ -2149,6 +3498,123 @@ final class FileSearchTests: XCTestCase {
             XCTAssertTrue(nested.continueAfter(CocoaError(.fileReadNoPermission), at: url, root: root))
         }
         XCTAssertEqual(nested.distinctInaccessiblePaths, [child.path, root.appendingPathComponent("Restricted-Sibling").path])
+    }
+
+    func testRemovingPendingRootDuringFullScanDoesNotRepublishIt() async throws {
+        let context = makeContext()
+        let a = context.directory.appendingPathComponent("A", isDirectory: true)
+        let b = context.directory.appendingPathComponent("B", isDirectory: true)
+        for root in [a, b] {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let file = b.appendingPathComponent("removed-grant.txt")
+        try Data().write(to: file)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        try await store.reconcileRoots(retaining: [a, b], revision: 1)
+        let old = try await store.beginRootGeneration(rootURL: b)
+        try await store.upsert([item(path: file.path, name: file.lastPathComponent, kind: .file)], in: old)
+        try await store.commitRootGeneration(old)
+        let before = try await store.query(.init(query: "removed-grant", includeHidden: true))
+        XCTAssertEqual(before.results.count, 1)
+
+        let sink = ObservingBackgroundIndexSink(store: store, afterUpsert: { token in
+            guard token.rootPath == a.standardizedFileURL.path else { return }
+            try await store.reconcileRoots(retaining: [a], revision: 2)
+        })
+        let indexer = FileSearchBackgroundIndexer(
+            sink: sink, rootProvider: { _ in
+                .init(roots: [.init(url: a, scope: .files), .init(url: b, scope: .files)])
+            }, activityGate: .init(requiredIdleDuration: 0), configuration: indexingTestConfiguration,
+            initialIndexProgress: .init()
+        )
+        let result = await indexer.run(mode: .full)
+        XCTAssertEqual(result, .deferred)
+        let after = try await store.query(.init(query: "removed-grant", includeHidden: true))
+        XCTAssertTrue(after.results.isEmpty)
+        let roots = try await store.rootStatuses()
+        XCTAssertEqual(roots.map(\.rootPath), [a.standardizedFileURL.path])
+        let pending = try await store.dirtyPaths()
+        XCTAssertTrue(pending.isEmpty)
+        await store.close()
+    }
+
+    func testStaleResolutionCannotUndoRevocationOrQueueRetriesButRegrantWorks() async throws {
+        let context = makeContext()
+        let root = context.directory.appendingPathComponent("Grant", isDirectory: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        try await store.reconcileRoots(retaining: [root], revision: 1)
+        let active = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(active)
+        let path = root.appendingPathComponent("in-flight.txt").standardizedFileURL
+        try await store.markDirty(path)
+        let read = try await store.leafSnapshot([path.path], under: active.rootPath)
+        let snapshot = try XCTUnwrap(read)
+        let revision = try XCTUnwrap(snapshot.revisions.first ?? nil)
+        let pending = try await store.beginComparison(rootURL: root)
+        try await store.reconcileRoots(retaining: [], revision: 2)
+        do {
+            try await store.reconcileRoots(retaining: [root], revision: 1)
+            XCTFail("A late bookmark resolution must not restore the old grant")
+        } catch is CancellationError {}
+        do {
+            _ = try await store.beginRootGeneration(rootURL: root)
+            XCTFail("An old lease must not recreate the removed root")
+        } catch is CancellationError {}
+        do {
+            try await store.commitRootGeneration(pending)
+            XCTFail("An in-flight scan must not publish a removed root")
+        } catch is CancellationError {}
+        do {
+            _ = try await store.applyLeafBatch(
+                [.init(path: path.path, revision: revision, item: nil)],
+                under: active.rootPath, generation: snapshot.generation, maximumIndexedItems: 10
+            )
+            XCTFail("A revoked leaf batch must be cancelled")
+        } catch is CancellationError {}
+        try await store.postponeRetry(path)
+        let dirty = try await store.dirtyPaths()
+        XCTAssertTrue(dirty.isEmpty)
+        try await store.reconcileRoots(retaining: [root], revision: 3)
+        let fresh = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(fresh)
+        let roots = try await store.rootStatuses()
+        XCTAssertEqual(roots.map(\.rootPath), [fresh.rootPath])
+        await store.close()
+    }
+
+    func testRestrictedPreservationFiltersDevelopmentCachesBeforePaging() async throws {
+        let context = makeContext()
+        let root = context.directory.appendingPathComponent("Root", isDirectory: true)
+        let restricted = root.appendingPathComponent("Restricted_%_中", isDirectory: true).standardizedFileURL.path
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let old = try await store.beginRootGeneration(rootURL: root)
+        let anchors = FileSearchExclusionPolicy.cacheDirectories.map { restricted + $0 }
+        let cached = anchors.flatMap { path in
+            [item(path: path, name: "cache-dir", kind: .folder),
+             item(path: path + "/cached.dat", name: "cached.dat", kind: .file)]
+        }
+        let kept = [restricted + "/.m2/repository-other/file", restricted + "/.m2/settings.xml"]
+        try await store.upsert(cached + kept.map { item(path: $0, name: "keep", kind: .file) }, in: old)
+        try await store.commitRootGeneration(old)
+        let scan = try await store.beginComparison(rootURL: root)
+        let first = try await store.preserveCommittedEntries(
+            under: restricted, excluding: [], excludeDevelopmentCaches: true,
+            in: scan, afterPath: nil, limit: 1
+        )
+        XCTAssertEqual(first.entries.map(\.path), [kept[0]])
+        XCTAssertTrue(first.hasMore)
+        let second = try await store.preserveCommittedEntries(
+            under: restricted, excluding: [], excludeDevelopmentCaches: true,
+            in: scan, afterPath: first.entries.last?.path, limit: 1
+        )
+        XCTAssertEqual(second.entries.map(\.path), [kept[1]])
+        XCTAssertFalse(second.hasMore)
+        try await store.commitRootGeneration(scan)
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, kept.count)
+        let hits = try await store.query(.init(query: "cached.dat", includeHidden: true))
+        XCTAssertTrue(hits.results.isEmpty)
+        await store.close()
     }
 
     func testPreservedEntryBatchesRespectBoundariesExclusionsAndNewerMetadata() async throws {
@@ -2211,7 +3677,7 @@ final class FileSearchTests: XCTestCase {
         } catch FileSearchIndexStoreError.staleGeneration {}
     }
 
-    func testPermissionLostAfterCountingPreservesOnlyRestrictedEntriesAndRecovers() async throws {
+    func testPermissionLostAtScanStartPreservesOnlyRestrictedEntriesAndRecovers() async throws {
         let context = makeContext()
         let root = context.directory.appendingPathComponent("Root", isDirectory: true)
         let restricted = root.appendingPathComponent("Restricted", isDirectory: true)
@@ -2271,7 +3737,7 @@ final class FileSearchTests: XCTestCase {
         XCTAssertEqual(recoveredStatus.first?.inaccessibleLocationCount, 0)
     }
 
-    func testPermissionRestoredBetweenCountingAndIndexingLeavesNoStaleWarning() async throws {
+    func testPermissionRestoredAtScanStartLeavesNoStaleWarning() async throws {
         let context = makeContext()
         let root = context.directory.appendingPathComponent("Root", isDirectory: true)
         let restricted = root.appendingPathComponent("Restricted", isDirectory: true)
@@ -2353,7 +3819,7 @@ final class FileSearchTests: XCTestCase {
         XCTAssertEqual(recorded, [.full, .incremental])
     }
 
-    func testPreservationCapacityFailureKeepsOldCommittedGenerationIntact() async throws {
+    func testPreservationCapacityLimitKeepsOldCommittedGenerationIntact() async throws {
         let context = makeContext()
         let root = context.directory.appendingPathComponent("Root", isDirectory: true)
         let restricted = root.appendingPathComponent("Restricted", isDirectory: true)
@@ -2380,7 +3846,9 @@ final class FileSearchTests: XCTestCase {
             configuration: indexingTestConfiguration
         )
         let result = await indexer.run(mode: .full)
-        guard case .failed = result else { return XCTFail("must abort instead of losing protected rows: \(result)") }
+        guard case .limited = result else { return XCTFail("must signal capacity without losing protected rows: \(result)") }
+        let limited = try await store.hasReachedLimit()
+        XCTAssertTrue(limited)
         let statuses = try await store.rootStatuses()
         XCTAssertEqual(statuses.first?.indexedItemCount, 995)
         XCTAssertEqual(statuses.first?.isIndexing, false)
@@ -2431,7 +3899,7 @@ final class FileSearchTests: XCTestCase {
         XCTAssertTrue(dirty.contains { $0.path == failing.path })
     }
 
-    func testInventoryDetectsAddedAndRemovedFilesBeforeGlobalTotalIsReached() async throws {
+    func testSinglePassIndexesLiveChangesWithoutInventingATotal() async throws {
         let context = makeContext()
         let first = context.directory.appendingPathComponent("A-First", isDirectory: true)
         let second = context.directory.appendingPathComponent("B-Second", isDirectory: true)
@@ -2449,16 +3917,19 @@ final class FileSearchTests: XCTestCase {
                 try Data().write(to: first.appendingPathComponent("added.txt"))
                 try FileManager.default.removeItem(at: removed)
                 let progress = await tracker.snapshot()
-                XCTAssertEqual(progress?.discoveredItems, 12)
+                XCTAssertEqual(progress?.discoveredItems, 0)
+                XCTAssertEqual(progress?.phase, .indexingFiles)
+                XCTAssertNil(progress?.fractionCompleted)
+                XCTAssertNil(progress?.estimatedRemaining)
             } else if root == second {
                 let progress = await tracker.snapshot()
-                XCTAssertEqual(progress?.discoveredItems, 12, "removed entry must be reconciled after first commit")
+                XCTAssertEqual(progress?.discoveredItems, 2, "only the completed root has been walked")
                 XCTAssertEqual(progress?.indexedItems, 2)
             }
         }, afterUpsert: { token in
             if token.rootPath == first.path {
                 let progress = await tracker.snapshot()
-                XCTAssertEqual(progress?.discoveredItems, 13, "addition must be visible even before exceeding global pre-count")
+                XCTAssertEqual(progress?.discoveredItems, 2, "count only the root and its current child")
             }
         })
         let indexer = FileSearchBackgroundIndexer(
@@ -2723,7 +4194,7 @@ final class FileSearchTests: XCTestCase {
         XCTAssertGreaterThan(sizes.max() ?? 0, 32)
     }
 
-    func testDirtyRootRecoveryUsesBoundedFastProfileForCommittedIndex() async throws {
+    func testDirtyRootRecoveryUsesBoundedBatchesForCommittedIndex() async throws {
         let context = makeContext()
         let root = context.directory
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -3325,7 +4796,44 @@ final class FileSearchTests: XCTestCase {
             dirtyPaths.map(\.standardizedFileURL.path),
             ["/legacy-authorized"]
         )
-        XCTAssertEqual(try userVersion(at: databaseURL), 7)
+        XCTAssertEqual(try userVersion(at: databaseURL), 9)
+    }
+
+    func testV8MigrationKeepsSearchableAliasesAndSkipsEmptyKeys() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert([
+            item(path: root.path + "/Math.app", name: "计算器", kind: .application, searchAliases: ["Calculator"]),
+            item(path: root.path + "/plain", name: "plain", kind: .file)
+        ], in: token)
+        try await store.commitRootGeneration(token)
+        await store.close()
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &writer), SQLITE_OK)
+        let legacy = """
+            DROP TABLE scan_retained;
+            ALTER TABLE dirty_paths DROP COLUMN retry_after;
+            ALTER TABLE dirty_paths DROP COLUMN failures;
+            DROP INDEX entries_aliases;
+            CREATE INDEX entries_aliases ON entries(kind, normalized_aliases);
+            PRAGMA user_version = 8;
+            """
+        XCTAssertEqual(sqlite3_exec(writer, legacy, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(writer)
+        let migrated = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let aliases = try await migrated.query(.init(query: "c"))
+        XCTAssertEqual(aliases.results.first?.item.displayName, "计算器")
+        let count = try await migrated.committedItemCount()
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(try userVersion(at: context.databaseURL), 9)
+        let partial = "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'entries_alias%' AND sql LIKE '%WHERE%'"
+        XCTAssertEqual(try indexScalar(partial, at: context.databaseURL), 4)
+        try await migrated.deferRetry(root)
+        let delayed = try await migrated.isRetryDelayed(root)
+        XCTAssertTrue(delayed)
+        await migrated.close()
     }
 
     func testV4MigrationRebuildsApplicationRootsButKeepsDocumentsQueryable() async throws {
@@ -3361,7 +4869,7 @@ final class FileSearchTests: XCTestCase {
             dirtyPaths.map(\.standardizedFileURL.path),
             ["/System/Applications"]
         )
-        XCTAssertEqual(try userVersion(at: databaseURL), 7)
+        XCTAssertEqual(try userVersion(at: databaseURL), 9)
     }
 
     private func makeContext() -> (
@@ -3456,6 +4964,10 @@ final class FileSearchTests: XCTestCase {
     }
 
     private func userVersion(at databaseURL: URL) throws -> Int32 {
+        try indexScalar("PRAGMA user_version", at: databaseURL)
+    }
+
+    private func indexScalar(_ sql: String, at databaseURL: URL) throws -> Int32 {
         var database: OpaquePointer?
         guard sqlite3_open_v2(
             databaseURL.path,
@@ -3467,14 +4979,14 @@ final class FileSearchTests: XCTestCase {
         }
         defer { sqlite3_close_v2(database) }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "PRAGMA user_version", -1, &statement, nil)
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil)
                 == SQLITE_OK,
               let statement else {
-            throw FileSearchIndexStoreError.unavailable("无法读取 user_version")
+            throw FileSearchIndexStoreError.unavailable("无法读取测试结果 \(sql)")
         }
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else {
-            throw FileSearchIndexStoreError.unavailable("user_version 为空")
+            throw FileSearchIndexStoreError.unavailable("查询结果为空 \(sql)")
         }
         return sqlite3_column_int(statement, 0)
     }
@@ -4773,7 +6285,7 @@ private actor FileSearchIndexModeRecorder {
     }
 }
 
-/// Deterministic filesystem changes/failures between count, staging and commit.
+/// Deterministic filesystem changes/failures during single-pass staging and commit.
 /// Production SQLite remains the sink so tests verify generation visibility.
 private actor ObservingBackgroundIndexSink: FileSearchBackgroundIndexSink {
     let store: FileSearchIndexStore
@@ -4814,18 +6326,44 @@ private actor ObservingBackgroundIndexSink: FileSearchBackgroundIndexSink {
         try await beforeBegin(rootURL)
         return try await store.beginRootGeneration(rootURL: rootURL)
     }
+    func beginComparison(rootURL: URL) async throws -> FileSearchRootGeneration {
+        try await beforeBegin(rootURL)
+        return try await store.beginComparison(rootURL: rootURL)
+    }
+    func readyDirtyPaths(limit: Int) async throws -> [URL] { try await store.readyDirtyPaths(limit: limit) }
+    func postponeRetry(_ url: URL) async throws { try await store.postponeRetry(url) }
+    func isRetryDelayed(_ url: URL) async throws -> Bool { try await store.isRetryDelayed(url) }
     func upsert(_ items: [FileSearchItem], in token: FileSearchRootGeneration) async throws {
+        try await upsert(items, in: token, checkpoint: nil)
+    }
+    func leafSnapshot(_ paths: [String], under root: String) async throws -> FileSearchLeafSnapshot? {
+        try await store.leafSnapshot(paths, under: root)
+    }
+    func applyLeafBatch(_ changes: [FileSearchLeafChange], under root: String,
+                        generation: Int64, maximumIndexedItems: Int) async throws -> IndexSet {
+        try await store.applyLeafBatch(changes, under: root, generation: generation,
+                                       maximumIndexedItems: maximumIndexedItems)
+    }
+    func cachedLabels(for paths: [String], root: String) async throws -> [FileSearchCachedLabels?] {
+        try await store.cachedLabels(for: paths, root: root)
+    }
+    func checkpoint(forRoot path: String) async throws -> FileSearchScanCheckpoint? {
+        try await store.checkpoint(forRoot: path)
+    }
+    func upsert(_ items: [FileSearchItem], in token: FileSearchRootGeneration,
+                checkpoint: FileSearchScanCheckpoint?) async throws {
         batchSizes.append(items.count)
-        try await store.upsert(items, in: token)
+        try await store.upsert(items, in: token, checkpoint: checkpoint)
         try await afterUpsert(token)
     }
     func upsertBatchSizes() -> [Int] { batchSizes }
     func preserveCommittedEntries(
-        under path: String, excluding excludedPaths: [String],
+        under path: String, excluding excludedPaths: [String], excludeDevelopmentCaches: Bool,
         in token: FileSearchRootGeneration, afterPath: String?, limit: Int
     ) async throws -> FileSearchPreservedEntryBatch {
         try await store.preserveCommittedEntries(
-            under: path, excluding: excludedPaths, in: token, afterPath: afterPath, limit: limit
+            under: path, excluding: excludedPaths, excludeDevelopmentCaches: excludeDevelopmentCaches,
+            in: token, afterPath: afterPath, limit: limit
         )
     }
     func commitRootGeneration(
@@ -4850,7 +6388,27 @@ private actor ObservingBackgroundIndexSink: FileSearchBackgroundIndexSink {
     }
 }
 
-private actor CancellingBackgroundIndexSink: FileSearchBackgroundIndexSink {
+private protocol NonPersistentTestSink: FileSearchBackgroundIndexSink {}
+
+private extension NonPersistentTestSink {
+    func beginComparison(rootURL: URL) async throws -> FileSearchRootGeneration {
+        try await beginRootGeneration(rootURL: rootURL)
+    }
+    func readyDirtyPaths(limit: Int) async throws -> [URL] { try await dirtyPaths(limit: limit) }
+    func postponeRetry(_ url: URL) async throws { try await markDirty(url) }
+    func isRetryDelayed(_ url: URL) async throws -> Bool { false }
+    func leafSnapshot(_ paths: [String], under root: String) async throws -> FileSearchLeafSnapshot? { nil }
+    func applyLeafBatch(_ changes: [FileSearchLeafChange], under root: String,
+                        generation: Int64, maximumIndexedItems: Int) async throws -> IndexSet { [] }
+    func cachedLabels(for paths: [String], root: String) async throws -> [FileSearchCachedLabels?] { Array(repeating: nil, count: paths.count) }
+    func checkpoint(forRoot path: String) async throws -> FileSearchScanCheckpoint? { nil }
+    func upsert(_ items: [FileSearchItem], in token: FileSearchRootGeneration,
+                checkpoint: FileSearchScanCheckpoint?) async throws {
+        try await upsert(items, in: token)
+    }
+}
+
+private actor CancellingBackgroundIndexSink: NonPersistentTestSink {
     func committedItemCount(under path: String, rootPath: String) throws -> Int { 0 }
     func reclaimFileEntries(excludingRootPath: String, limit: Int) throws -> Int { 0 }
     func hasReachedLimit() throws -> Bool { false }
@@ -4863,7 +6421,7 @@ private actor CancellingBackgroundIndexSink: FileSearchBackgroundIndexSink {
     func hasUnindexedRoots(_ urls: [URL]) throws -> Bool { !urls.isEmpty }
     func committedItemCount(excludingRootPath: String?) throws -> Int { 0 }
     func preserveCommittedEntries(
-        under path: String, excluding excludedPaths: [String],
+        under path: String, excluding excludedPaths: [String], excludeDevelopmentCaches: Bool,
         in token: FileSearchRootGeneration, afterPath: String?, limit: Int
     ) throws -> FileSearchPreservedEntryBatch { .init() }
 
@@ -4910,7 +6468,7 @@ private actor CancellingBackgroundIndexSink: FileSearchBackgroundIndexSink {
     }
 }
 
-private actor MultiBatchCleanupSink: FileSearchBackgroundIndexSink {
+private actor MultiBatchCleanupSink: NonPersistentTestSink {
     func committedItemCount(under path: String, rootPath: String) throws -> Int { 0 }
     func reclaimFileEntries(excludingRootPath: String, limit: Int) throws -> Int { 0 }
     func hasReachedLimit() throws -> Bool { false }
@@ -4927,7 +6485,7 @@ private actor MultiBatchCleanupSink: FileSearchBackgroundIndexSink {
     func hasUnindexedRoots(_ urls: [URL]) throws -> Bool { !urls.isEmpty }
     func committedItemCount(excludingRootPath: String?) throws -> Int { 0 }
     func preserveCommittedEntries(
-        under path: String, excluding excludedPaths: [String],
+        under path: String, excluding excludedPaths: [String], excludeDevelopmentCaches: Bool,
         in token: FileSearchRootGeneration, afterPath: String?, limit: Int
     ) throws -> FileSearchPreservedEntryBatch { .init() }
     func beginRootGeneration(rootURL: URL) throws -> FileSearchRootGeneration {
@@ -5068,5 +6626,1089 @@ final class PEEKLocalizationTests: XCTestCase {
         return (expression?.matches(in: value, range: range) ?? []).compactMap {
             Range($0.range, in: value).map { String(value[$0]) }
         }.sorted()
+    }
+}
+
+extension FileSearchTests {
+    func testRepeatedFileNotificationsDoNotResolveRootsForEmptyOrDelayedQueues() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "PEEK-Coalesced-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let initial = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(initial)
+        let missing = root.appendingPathComponent("vanished")
+        let delayed = root.appendingPathComponent("delayed")
+        try await store.deferRetry(delayed)
+        try await store.markDirty(missing)
+        let modes = FileSearchIndexModeRecorder()
+        var config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        config.fileEventDelay = .milliseconds(30)
+        config.sustainedEventDelay = .milliseconds(80)
+        let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { mode in
+            await modes.record(mode)
+            return .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), indexerConfiguration: indexingTestConfiguration,
+           coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        await coordinator.start()
+        for _ in 0..<16 { await coordinator.fileEventsDidArrive() }
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while try await store.dirtyRevision(for: missing.path) != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // A later delivery may already have been consumed by the preceding scan.
+        for _ in 0..<10 {
+            await coordinator.fileEventsDidArrive()
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        await coordinator.stop()
+        let recorded = await modes.recordedModes()
+        XCTAssertEqual(recorded, [.incremental])
+        let remaining = try await store.dirtyPaths()
+        XCTAssertEqual(remaining.map(\.path), [delayed.path])
+        await store.close()
+    }
+
+    func testApplicationChangeInterruptsExtraBatchWaitWithoutConsumingOrdinaryEvent() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "PEEK-UrgentBatch-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let initial = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(initial)
+        var config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        config.fileEventDelay = .milliseconds(30)
+        config.sustainedEventDelay = .seconds(30)
+        let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), indexerConfiguration: indexingTestConfiguration,
+           coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        await coordinator.start()
+        let first = root.appendingPathComponent("first")
+        let second = root.appendingPathComponent("second")
+        let app = root.appendingPathComponent("Removed.app")
+        try await store.markDirty(first)
+        await coordinator.fileEventsDidArrive()
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while try await store.dirtyRevision(for: first.path) != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await store.markDirty(second)
+        await coordinator.fileEventsDidArrive()
+        try await Task.sleep(for: .milliseconds(100))
+        try await store.markDirty(app)
+        await coordinator.fileEventsDidArrive(applicationPaths: [app.path])
+        let urgentDeadline = Date(timeIntervalSinceNow: 5)
+        while try await store.dirtyRevision(for: app.path) != nil, Date() < urgentDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await coordinator.stop()
+        let remaining = try await store.dirtyPaths()
+        XCTAssertEqual(remaining.map(\.path), [second.path])
+        await store.close()
+    }
+
+    func testUnmonitoredStartupUsesBoundedFullFallbackUntilMonitoringRecovers() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "PEEK-Unmonitored-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let initial = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(initial)
+        let modes = FileSearchIndexModeRecorder()
+        for (monitoring, hours) in [(false, 1), (false, 7), (true, 7)] {
+            let config = FileSearchIndexCoordinatorConfiguration(
+                schedulerIdentifier: "\(suite)-\(monitoring)-\(hours)", firstRunDelay: 1)
+            UserDefaults(suiteName: suite)?.set(Date().timeIntervalSince1970 - Double(hours * 3600),
+                                                forKey: config.lastFullIndexDefaultsKey)
+            let acquired = expectation(description: "Startup acquired roots")
+            let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { mode in
+                await modes.record(mode)
+                acquired.fulfill()
+                // Observe the selected mode without changing the saved timestamp.
+                throw CancellationError()
+            }, activityGate: .init(), indexerConfiguration: indexingTestConfiguration,
+               coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+            await coordinator.setEventMonitoringAvailable(monitoring)
+            await coordinator.start()
+            await fulfillment(of: [acquired], timeout: 5)
+            await coordinator.stop()
+        }
+        let recorded = await modes.recordedModes()
+        XCTAssertEqual(recorded, [.incremental, .full, .incremental])
+        await store.close()
+    }
+}
+
+extension FileSearchTests {
+    func testFileMonitorUsesBoundedExponentialRecovery() {
+        let delays = (0...8).map { FileSearchIndexRuntime.monitorRetryDelay(afterFailures: $0) }
+        XCTAssertEqual(delays, [0, 5, 10, 20, 40, 80, 160, 300, 300])
+        XCTAssertEqual(FileSearchIndexRuntime.monitorRetryDelay(afterFailures: .max), 300)
+    }
+
+    func testRootChangeOnlyRefreshesNewAndOverlappingGrants() {
+        let home = FileSearchBackgroundRoot(url: URL(fileURLWithPath: "/Fixture/Home"), scope: .files)
+        let child = FileSearchBackgroundRoot(url: home.url.appendingPathComponent("Work"), scope: .files)
+        let added = FileSearchBackgroundRoot(url: URL(fileURLWithPath: "/Fixture/Another"), scope: .files)
+        let apps = FileSearchBackgroundRoot(url: URL(fileURLWithPath: "/FakeApps"), scope: .applications)
+        let base = FileSearchWatchConfiguration(roots: [apps, home], policy: .init(paths: []))
+        let new = FileSearchWatchConfiguration(roots: [added, apps, .init(url: home.url, scope: .files, priority: 1)],
+                                                policy: base.policy)
+        XCTAssertEqual(new.refreshURLs(after: base).map(\.path), [added.url.path])
+        XCTAssertTrue(base.refreshURLs(after: new).isEmpty)
+        let nested = FileSearchWatchConfiguration(roots: [apps, home, child], policy: base.policy)
+        XCTAssertEqual(Set(nested.refreshURLs(after: base).map(\.path)), [home.url.path, child.url.path])
+        XCTAssertEqual(base.refreshURLs(after: nested).map(\.path), [home.url.path])
+        XCTAssertEqual(base.refreshURLs(after: base), base.urls)
+        XCTAssertEqual(base.refreshURLs(after: nil), base.urls)
+    }
+
+    func testFilterChangeTargetsSubtreesAndKeepsNestedGrantsIndependent() {
+        let roots: [FileSearchBackgroundRoot] = [
+            .init(url: URL(fileURLWithPath: "/Fixture/Home"), scope: .files),
+            .init(url: URL(fileURLWithPath: "/Fixture/Home/Work/Nested"), scope: .files),
+            .init(url: URL(fileURLWithPath: "/Fixture/Home/Work2"), scope: .files),
+            .init(url: URL(fileURLWithPath: "/FakeApps"), scope: .applications)
+        ]
+        let base = FileSearchWatchConfiguration(roots: roots, policy: .init(paths: []))
+        let exclusion = "/Fixture/Home/Work"
+        let filtered = FileSearchWatchConfiguration(roots: roots, policy: .init(paths: [exclusion, "/Outside"]))
+        let expected = [exclusion, roots[1].url.path]
+        XCTAssertEqual(filtered.refreshURLs(after: base).map(\.path), expected)
+        XCTAssertEqual(base.refreshURLs(after: filtered).map(\.path), expected)
+        let cache = FileSearchWatchConfiguration(roots: roots, policy: .init(paths: [], excludeDevelopmentCaches: true))
+        XCTAssertEqual(Set(cache.refreshURLs(after: base).map(\.path)), Set(roots.prefix(3).map(\.url.path)))
+        let redundant = FileSearchWatchConfiguration(roots: roots, policy: .init(paths: [exclusion, exclusion + "/tmp"]))
+        XCTAssertTrue(redundant.refreshURLs(after: filtered).isEmpty)
+    }
+
+    func testFileEventPersistenceFailureRetainsCursorForReplay() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let first = context.directory.appendingPathComponent("seen")
+        let next = context.directory.appendingPathComponent("replay")
+        try await store.recordFileEvents([first], cursor: 41)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let fail = """
+            CREATE TRIGGER fail_event_cursor BEFORE UPDATE ON index_state
+            WHEN NEW.key = 'event_cursor' BEGIN SELECT RAISE(ABORT, 'cursor failure'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(db, fail, nil, nil, nil), SQLITE_OK)
+        do {
+            try await store.recordFileEvents([next], cursor: 42)
+            XCTFail("Failed persistence must not advance the stream cursor")
+        } catch FileSearchIndexStoreError.sqlite(let message, _) {
+            XCTAssertTrue(message.contains("cursor failure"))
+        }
+        let cursor = try await store.fileEventCursor()
+        let dirty = try await store.dirtyPaths()
+        XCTAssertEqual(cursor, 41)
+        XCTAssertEqual(dirty.map(\.path), [first.path])
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER fail_event_cursor", nil, nil, nil), SQLITE_OK)
+        await store.close()
+        let replay = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let recovered = try await replay.fileEventCursor()
+        XCTAssertEqual(recovered, 41)
+        try await replay.recordFileEvents([next], cursor: 42)
+        let paths = try await replay.dirtyPaths()
+        XCTAssertEqual(Set(paths.map(\.path)), [first.path, next.path])
+        await replay.close()
+    }
+}
+
+
+extension FileSearchTests {
+    func testRecoveryLabelsIncludeHiddenDirectoriesAndSkipAliasAndApplicationMetadata() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func entry(_ name: String, _ kind: FileSearchItemKind, aliases: [String] = [],
+                   version: String? = nil) -> FileSearchItem {
+            FileSearchItem(url: root.appendingPathComponent(name), displayName: name, kind: kind,
+                           typeDescription: "Local label", isHidden: kind == .folder,
+                           fileSize: kind == .folder ? nil : 42, createdAt: stamp, modifiedAt: stamp,
+                           applicationVersion: version, searchAliases: aliases)
+        }
+        let folder = entry(".hidden", .folder)
+        let file = entry("document", .file)
+        let entries = [folder, file, entry("bundle.app", .application),
+                       entry("renamed", .file, aliases: ["other"]),
+                       entry("versioned", .file, version: "2")]
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(entries, in: token)
+        try await store.commitRootGeneration(token)
+        let labels = try await store.cachedLabels(for: entries.map(\.id), root: root.path)
+        XCTAssertEqual(labels.count, entries.count)
+        XCTAssertTrue(labels.dropFirst(2).allSatisfy { $0 == nil })
+        XCTAssertEqual(labels[0]?.kind, .folder)
+        XCTAssertEqual(labels[0]?.isHidden, true)
+        XCTAssertNil(labels[0]?.size)
+        XCTAssertEqual(labels[1]?.kind, .file)
+        XCTAssertEqual(labels[1]?.isHidden, false)
+        XCTAssertEqual(labels[1]?.size, 42)
+        await store.close()
+    }
+
+    func testFullPublicationSkipsRetainedRangesButPrunesEveryGapAndReplacesEndpoints() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let files = (100..<200).map {
+            item(path: root.path + "/entry-\($0)", name: "entry-\($0)", kind: .file)
+        }
+        let old = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(files, in: old)
+        try await store.commitRootGeneration(old)
+        let token = try await store.beginComparison(rootURL: root)
+        // Publish ranges out of order with retained single keys before,
+        // between, and beyond them. All other old keys have disappeared.
+        var indexed = 0
+        for range in [50...79, 10...29] {
+            indexed += range.count
+            let saved = FileSearchScanCheckpoint(
+                token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+                excludedSubtrees: [], exclusions: .init(paths: []), lastPath: files[range.upperBound].id,
+                descend: false, indexed: indexed, statistics: .init(indexedFiles: indexed)
+            )
+            try await store.upsert(Array(files[range]), in: token, checkpoint: saved)
+        }
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_ranges", at: context.databaseURL), 2)
+        try await store.upsert([files[1], files[40], files[90]], in: token)
+        let changed = [10, 40, 79].map {
+            item(path: files[$0].id, name: "replacement-\($0)", kind: .folder)
+        }
+        try await store.upsert(changed, in: token)
+        try await store.commitRootGeneration(token)
+        let metadata = try await store.metadata()
+        XCTAssertEqual(metadata.statistics.indexedFiles, 50)
+        XCTAssertEqual(metadata.statistics.indexedFolders, 3)
+        let outside = """
+            SELECT count(*) FROM entries
+            WHERE substr(path, -3) NOT BETWEEN '110' AND '129'
+              AND substr(path, -3) NOT BETWEEN '150' AND '179'
+              AND substr(path, -3) NOT IN ('101', '140', '190')
+            """
+        XCTAssertEqual(try indexScalar(outside, at: context.databaseURL), 0)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE display_name LIKE 'replacement-%'",
+                                       at: context.databaseURL), 3)
+        await store.close()
+    }
+}
+
+extension FileSearchTests {
+    func testWarmWalkPreservesNamesDatesHiddenPathsAndPackageBoundaries() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let folder = root.appendingPathComponent(".hidden", isDirectory: true)
+        let package = root.appendingPathComponent("Wrapper.app", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: package, withIntermediateDirectories: true)
+        try Data().write(to: package.appendingPathComponent("not-searchable.txt"))
+        let link = root.appendingPathComponent("backlink")
+        try fm.createSymbolicLink(at: link, withDestinationURL: root)
+        let names = ["校验 版本 %23.txt", "Mixed-#?-Case.md", "👩‍💻.swift", "resumé.txt"]
+        let urls = names.map { folder.appendingPathComponent($0) }
+        for file in urls { try Data("before".utf8).write(to: file) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(requiredIdleDuration: 0), configuration: indexingTestConfiguration)
+        let first = await indexer.run(mode: .full)
+        guard case .completed = first else { return XCTFail("Expected first full pass") }
+        var reader: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &reader), SQLITE_OK)
+        defer { sqlite3_close(reader) }
+        // Reading the fixture can itself change atime, without changing
+        // its contents. Compare stable fields exactly and independently
+        // bracket atime by fresh filesystem readings around the warm pass.
+        let fields = "path, display_name, type_description, is_hidden, file_size, created_at, modified_at"
+        func accessTime(_ path: String) throws -> Double {
+            let fresh = URL(fileURLWithPath: path, isDirectory: false)
+            let values = try fresh.resourceValues(forKeys: [.contentAccessDateKey])
+            return try XCTUnwrap(values.contentAccessDate).timeIntervalSince1970
+        }
+        let before = try Dictionary(uniqueKeysWithValues: urls.map { url in
+            (url.standardizedFileURL.path, try accessTime(url.path))
+        })
+        let copy = "CREATE TEMP TABLE baseline AS SELECT \(fields) FROM entries WHERE kind=1"
+        XCTAssertEqual(sqlite3_exec(reader, copy, nil, nil, nil), SQLITE_OK)
+        let next = await indexer.run(mode: .full)
+        XCTAssertEqual(first, next)
+        var statement: OpaquePointer?
+        let differences = "SELECT * FROM baseline EXCEPT SELECT \(fields) FROM entries WHERE kind=1"
+        XCTAssertEqual(sqlite3_prepare_v2(reader, differences, -1, &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+        sqlite3_finalize(statement)
+        var times: OpaquePointer?
+        let select = "SELECT path, last_opened_at FROM entries WHERE kind=1 AND is_hidden=1"
+        XCTAssertEqual(sqlite3_prepare_v2(reader, select, -1, &times, nil), SQLITE_OK)
+        defer { sqlite3_finalize(times) }
+        var counted = 0
+        while sqlite3_step(times) == SQLITE_ROW {
+            let path = String(cString: try XCTUnwrap(sqlite3_column_text(times, 0)))
+            let indexed = sqlite3_column_double(times, 1)
+            let lower = try XCTUnwrap(before[path])
+            let upper = try accessTime(path)
+            XCTAssertGreaterThanOrEqual(indexed, lower)
+            XCTAssertLessThanOrEqual(indexed, upper)
+            counted += 1
+        }
+        XCTAssertEqual(counted, names.count)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE kind=1 AND is_hidden=1",
+                                        at: context.databaseURL), Int32(names.count))
+        let contents = try await store.query(.init(query: "not-searchable", includeHidden: true))
+        XCTAssertTrue(contents.results.isEmpty)
+        try fm.removeItem(at: urls[0])
+        try Data("new-longer".utf8).write(to: urls[1])
+        let changed = await indexer.run(mode: .full)
+        guard case .completed = changed else { return XCTFail("Expected comparison pass") }
+        let removed = try await store.query(.init(query: "校验", includeHidden: true))
+        let modified = try await store.query(.init(query: "Mixed", includeHidden: true))
+        XCTAssertTrue(removed.results.isEmpty)
+        XCTAssertEqual(modified.results.first?.item.fileSize, 10)
+        await store.close()
+    }
+
+    @MainActor
+    func testMonitoredAccessRetiresAfterLastBorrowAndCannotBeReopened() async throws {
+        let releases = FileSearchLeaseReleaseRecorder()
+        let monitor = FileSearchMonitoredAccess(.init(roots: [], release: { await releases.recordRelease() }))
+        let first = try XCTUnwrap(monitor.borrow())
+        let second = try XCTUnwrap(monitor.borrow())
+        await monitor.retire()
+        XCTAssertNil(monitor.borrow())
+        await second.release()
+        let pending = await releases.releaseCount()
+        XCTAssertEqual(pending, 0)
+        await first.release()
+        await monitor.retire()
+        let completed = await releases.releaseCount()
+        XCTAssertEqual(completed, 1)
+    }
+
+    func testFileEventCanBorrowWatcherButScheduledAndFullScansResolveNewGrants() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let initial = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(initial)
+        let roots = [FileSearchBackgroundRoot(url: root, scope: .files)]
+        let resolved = FileSearchIndexModeRecorder()
+        let releases = FileSearchLeaseReleaseRecorder()
+        let monitor = await FileSearchMonitoredAccess(.init(roots: roots, release: { await releases.recordRelease() }))
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { mode in
+            await resolved.record(mode)
+            return .init(roots: roots)
+        }, monitoredAccess: { await monitor.borrow() }, activityGate: .init(requiredIdleDuration: 0),
+           configuration: indexingTestConfiguration)
+        let file = root.appendingPathComponent("watch.txt")
+        try Data("value".utf8).write(to: file)
+        try await store.recordFileEvents([file], cursor: 91)
+        let event = await indexer.run(mode: .incremental, trigger: .fileEvents)
+        XCTAssertEqual(event, .completed(mode: .incremental, roots: 1, items: 1))
+        _ = await indexer.run(mode: .incremental, trigger: .scheduled)
+        _ = await indexer.run(mode: .full, trigger: .fileEvents)
+        await monitor.retire()
+        _ = await indexer.run(mode: .incremental, trigger: .fileEvents)
+        let modes = await resolved.recordedModes()
+        XCTAssertEqual(modes, [.incremental, .full, .incremental])
+        let closed = await releases.releaseCount()
+        XCTAssertEqual(closed, 1)
+        await store.close()
+    }
+
+    func testOrderedLabelLookupPreservesDuplicateAndByteDistinctPathSlots() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        let composed = root.path + "/caf\u{e9}"
+        let decomposed = root.path + "/cafe\u{301}"
+        XCTAssertGreaterThan(FileSearchPathOrder.compare(composed, decomposed), 0)
+        XCTAssertLessThan(FileSearchPathOrder.compare("a", "aa"), 0)
+        XCTAssertEqual(FileSearchPathOrder.compare("a", "a"), 0)
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        let files = [composed, decomposed].enumerated().map { n, path in
+            FileSearchItem(url: URL(fileURLWithPath: path), displayName: "key-\(n)", kind: .file,
+                           typeDescription: "test", isHidden: false, fileSize: Int64(n + 1),
+                           createdAt: stamp, modifiedAt: stamp, indexedPath: path)
+        }
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(files, in: token)
+        try await store.commitRootGeneration(token)
+        let slots = try await store.cachedLabels(
+            for: [decomposed, root.path + "/absent", composed, decomposed], root: root.path
+        )
+        XCTAssertEqual(slots.map { $0?.size }, [2, nil, 1, 2])
+        await store.close()
+    }
+
+    func testWrappedEventIDResetsCursorWithRootInvalidationAndKeepsLaterCursor() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        try await store.recordFileEvents([], cursor: 170)
+        try await store.recordFileEvents([root], cursor: 3, wrapped: true)
+        let next = try await store.fileEventCursor()
+        XCTAssertEqual(next, 3)
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(pending.map(\.path), [root.path])
+        try await store.recordFileEvents([root], cursor: 2)
+        let after = try await store.fileEventCursor()
+        XCTAssertEqual(after, 3)
+        await store.close()
+    }
+}
+
+extension FileSearchTests {
+    func testLeafBatchUpdatesTheRootCountOnceForAnEntireDelivery() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(token)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let audit = """
+            CREATE TABLE count_changes(total INTEGER);
+            CREATE TRIGGER count_rollup AFTER UPDATE OF indexed_files ON roots
+            BEGIN INSERT INTO count_changes VALUES(NEW.indexed_files); END;
+            """
+        XCTAssertEqual(sqlite3_exec(db, audit, nil, nil, nil), SQLITE_OK)
+        let urls = (0..<12).map { root.appendingPathComponent("batch-\($0).txt") }
+        for file in urls { try Data().write(to: file) }
+        try await store.recordFileEvents(urls, cursor: 1)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), configuration: indexingTestConfiguration)
+        let outcome = await indexer.run(mode: .incremental, trigger: .fileEvents)
+        XCTAssertEqual(outcome, .completed(mode: .incremental, roots: 12, items: 12))
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM count_changes", at: context.databaseURL), 1)
+        XCTAssertEqual(try indexScalar("SELECT total FROM count_changes", at: context.databaseURL), 12)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM dirty_paths", at: context.databaseURL), 0)
+        await store.close()
+    }
+
+    func testLeafBatchIsAtomicAndRetriesWithoutPartialAcknowledgements() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(token)
+        let files = ["first", "second", "third"].map { item(path: root.path + "/" + $0, name: $0, kind: .file) }
+        try await store.recordFileEvents(files.map(\.url), cursor: 1)
+        let read = try await store.leafSnapshot(files.map(\.id), under: root.path)
+        let snapshot = try XCTUnwrap(read)
+        let changes = try files.enumerated().map { pos, file in
+            FileSearchLeafChange(path: file.id, revision: try XCTUnwrap(snapshot.revisions[pos]), item: file)
+        }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let fail = """
+            CREATE TRIGGER fail_second BEFORE INSERT ON entries WHEN NEW.display_name = 'second'
+            BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(db, fail, nil, nil, nil), SQLITE_OK)
+        do {
+            _ = try await store.applyLeafBatch(changes, under: root.path, generation: snapshot.generation,
+                                                maximumIndexedItems: 3)
+            XCTFail("The failed second insert must roll back the whole batch")
+        } catch is FileSearchIndexStoreError {}
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries", at: context.databaseURL), 0)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM dirty_paths", at: context.databaseURL), 3)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER fail_second", nil, nil, nil), SQLITE_OK)
+        try await store.markDirty(files[2].url)
+        let handled = try await store.applyLeafBatch(changes, under: root.path, generation: snapshot.generation,
+                                                      maximumIndexedItems: 3)
+        XCTAssertEqual(handled, IndexSet(0..<3))
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, 2, "A superseded observation must not be published")
+        let remaining = try await store.dirtyPaths()
+        XCTAssertEqual(remaining.map(\.path), [files[2].id])
+        await store.close()
+    }
+
+    func testLeafBatchHonorsCapacityReplaysAndSupersedingGeneration() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let token = try await store.beginRootGeneration(rootURL: root)
+        let files = ["added", "replay", "removed", "overflow"].map {
+            item(path: root.path + "/" + $0, name: $0, kind: .file)
+        }
+        try await store.upsert([files[1], files[2]], in: token)
+        try await store.commitRootGeneration(token)
+        try await store.recordFileEvents(files.map(\.url), cursor: 1)
+        let read = try await store.leafSnapshot(files.map(\.id), under: root.path)
+        let snapshot = try XCTUnwrap(read)
+        let changes = try files.enumerated().map { pos, file in
+            FileSearchLeafChange(path: file.id, revision: try XCTUnwrap(snapshot.revisions[pos]),
+                                 item: pos == 2 ? nil : file)
+        }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let forbid = """
+            CREATE TRIGGER forbid_replay BEFORE UPDATE ON entries
+            BEGIN SELECT RAISE(ABORT, 'unchanged row'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(db, forbid, nil, nil, nil), SQLITE_OK)
+        let handled = try await store.applyLeafBatch(changes, under: root.path, generation: snapshot.generation,
+                                                      maximumIndexedItems: 2)
+        XCTAssertEqual(handled, IndexSet(0..<3))
+        let remaining = try await store.dirtyPaths()
+        XCTAssertEqual(remaining.map(\.path), [files[3].id])
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE display_name IN ('added','replay')",
+                                       at: context.databaseURL), 2)
+        let other = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(other)
+        try await store.markDirty(files[0].url)
+        do {
+            _ = try await store.applyLeafBatch(changes, under: root.path, generation: snapshot.generation,
+                                                maximumIndexedItems: 3)
+            XCTFail("Stale observations must not enter a replacement generation")
+        } catch FileSearchIndexStoreError.staleGeneration {}
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(pending.map(\.path), [files[0].id])
+        await store.close()
+    }
+
+    func testSubtreeCommitKeepsNestedOwnerAndLaterEvents() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let root = context.directory
+        let folder = root.appendingPathComponent("folder")
+        let nested = folder.appendingPathComponent("other-owner")
+        for url in [root, nested] {
+            let token = try await store.beginRootGeneration(rootURL: url)
+            try await store.commitRootGeneration(token)
+        }
+        let nestedLeaf = nested.appendingPathComponent("new.txt")
+        let latest = folder.appendingPathComponent("later.txt")
+        try await store.recordFileEvents([folder, nestedLeaf], cursor: 65)
+        let token = try await store.beginComparison(rootURL: root)
+        try await store.recordFileEvents([latest], cursor: 66)
+        try await store.commitSubtreeGeneration(token, path: folder.path)
+        let pending = try await store.dirtyPaths()
+        XCTAssertEqual(Set(pending.map(\.path)), [latest.path, nestedLeaf.path])
+        await store.close()
+    }
+}
+
+extension FileSearchTests {
+    func testBulkDirectoryMatchesLstatAndNeverFollowsLinks() throws {
+        let root = makeContext().directory
+        let folder = root.appendingPathComponent("子目录", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let filenames = ["ASCII.txt", ".隐藏.txt", "📂 e\u{301} #?.md", "résumé %.txt"]
+        for name in filenames { try Data("Fixture".utf8).write(to: root.appendingPathComponent(name)) }
+        let link = root.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: link, withDestinationURL: folder)
+        let expected = try fm.contentsOfDirectory(atPath: root.path)
+        var bulk = FileSearchBulkDirectory()
+        var names: [String] = []
+        var records: [String: FileSearchFileSnapshot] = [:]
+        XCTAssertTrue(try bulk.read(root) { name, metadata in
+            names.append(name)
+            records[name] = metadata
+        })
+        XCTAssertEqual(names.count, expected.count)
+        XCTAssertEqual(Set(names.map { Data($0.utf8) }), Set(expected.map { Data($0.utf8) }))
+        XCTAssertNil(records["alias"])
+        for name in filenames + [folder.lastPathComponent] {
+            let row = try XCTUnwrap(records[name])
+            let direct = try XCTUnwrap(FileSearchFileSnapshot(url: root.appendingPathComponent(name)))
+            XCTAssertEqual(row.kind, direct.kind)
+            XCTAssertEqual(row.size, direct.size)
+            XCTAssertEqual(row.hiddenFlag, direct.hiddenFlag)
+            XCTAssertEqual(row.created, direct.created)
+            XCTAssertEqual(row.modified, direct.modified)
+            XCTAssertEqual(row.changed, direct.changed)
+            XCTAssertLessThanOrEqual(row.accessed, direct.accessed)
+        }
+        XCTAssertThrowsError(try bulk.read(link) { _, _ in XCTFail("Must not follow the link") }) { error in
+            let code = (error as? POSIXError)?.code
+            XCTAssertTrue(code == .ELOOP || code == .ENOTDIR)
+        }
+        try Data().write(to: root.appendingPathComponent("._sidecar"))
+        XCTAssertFalse(try bulk.read(root) { _, _ in }, "Defer AppleDouble visibility to Foundation")
+    }
+
+    func testBulkDirectoryReadsMultipleBuffersAndRejectsIncompleteRecords() throws {
+        let root = makeContext().directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let prefix = String(repeating: "a", count: 110)
+        // More than one native buffer, even if the filesystem returns only
+        // a short fixed header. No file contents need to be read.
+        let names = (0..<600).map { "\(prefix)-\($0).txt" }
+        for name in names { try Data().write(to: root.appendingPathComponent(name)) }
+        var bulk = FileSearchBulkDirectory()
+        var listed: [String] = []
+        XCTAssertTrue(try bulk.read(root) { name, metadata in
+            XCTAssertEqual(metadata?.size, 0)
+            listed.append(name)
+        })
+        XCTAssertEqual(listed.sorted(), names.sorted())
+        let truncated = [UInt8](repeating: 0, count: 12)
+        truncated.withUnsafeBytes { XCTAssertNil(FileSearchBulkDirectory.decode($0)) }
+    }
+}
+
+extension FileSearchTests {
+    func testEventBatchPersistsOneRevisionAcrossCallbacksAndKeepsNestedOwners() async throws {
+        let context = makeContext()
+        let root = context.directory
+        let parent = root.appendingPathComponent("Projects", isDirectory: true)
+        let nested = parent.appendingPathComponent("Private", isDirectory: true)
+        let roots = [root, nested].map { FileSearchBackgroundRoot(url: $0, scope: .files) }
+        let policy = FileSearchExclusionPolicy(paths: [])
+        var batch = FileSearchEventBatch(roots: roots, policy: policy)
+        for id in 1...100 {
+            XCTAssertFalse(batch.append([.init(path: parent.path + "/save.txt", flags: 0, id: UInt64(id))]))
+        }
+        var later = FileSearchEventBatch(roots: roots, policy: policy)
+        later.append([.init(path: parent.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), id: 101),
+                      .init(path: nested.path + "/keep.txt", flags: 0, id: 102)])
+        batch.merge(later)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let pending = try XCTUnwrap(batch.drain())
+        XCTAssertNil(batch.drain())
+        XCTAssertFalse(pending.wrapped)
+        XCTAssertEqual(pending.cursor, 102)
+        XCTAssertEqual(Set(pending.paths.map(\.path)), [parent.path, nested.path + "/keep.txt"])
+        try await store.recordFileEvents(pending.paths, cursor: pending.cursor, wrapped: pending.wrapped)
+        XCTAssertEqual(try indexScalar("SELECT int_value FROM index_state WHERE key = 'dirty_revision'",
+                                       at: context.databaseURL), 1)
+        let cursor = try await store.fileEventCursor()
+        XCTAssertEqual(cursor, 102)
+        await store.close()
+    }
+
+    func testEventBatchRespectsWrapUrgentBundleAndStreamBoundaries() throws {
+        let root = URL(fileURLWithPath: "/Fixture/Documents", isDirectory: true)
+        let second = URL(fileURLWithPath: "/Fixture/Other", isDirectory: true)
+        let roots = [root, second].map { FileSearchBackgroundRoot(url: $0, scope: .files) }
+        var batch = FileSearchEventBatch(roots: roots, policy: .init(paths: []))
+        XCTAssertFalse(batch.append([.init(path: root.path + "/.build/skip", flags: 0, id: 91)]))
+        XCTAssertNil(batch.drain())
+        XCTAssertFalse(batch.append([.init(path: root.path + "/sub", flags: 0, id: 92)]))
+        XCTAssertTrue(batch.append([.init(path: root.path + "/sub/Unit.app/Contents/Info.plist",
+                                          flags: 0, id: 93)]))
+        let urgent = try XCTUnwrap(batch.drain())
+        XCTAssertEqual(urgent.applicationPaths, [root.path + "/sub/Unit.app"])
+        XCTAssertEqual(Set(urgent.paths.map(\.path)), [root.path + "/sub", root.path + "/sub/Unit.app"])
+        XCTAssertFalse(batch.append([.init(path: root.path + "/pending", flags: 0, id: 94)]))
+        var later = FileSearchEventBatch(roots: roots, policy: .init(paths: []))
+        XCTAssertTrue(later.append([
+            .init(path: root.path, flags: UInt32(kFSEventStreamEventFlagEventIdsWrapped), id: 1),
+            .init(path: root.path + "/new", flags: 0, id: 2)
+        ]))
+        batch.merge(later)
+        let wrapped = try XCTUnwrap(batch.drain())
+        XCTAssertTrue(wrapped.wrapped)
+        XCTAssertEqual(wrapped.cursor, 2)
+        XCTAssertEqual(Set(wrapped.paths.map(\.path)), [root.path, second.path])
+        XCTAssertTrue(batch.append([.init(path: root.path, flags: UInt32(kFSEventStreamEventFlagRootChanged), id: 3)]))
+        let moved = try XCTUnwrap(batch.drain())
+        XCTAssertEqual(moved.paths.map(\.path), [root.path])
+        XCTAssertFalse(moved.wrapped)
+        XCTAssertTrue(batch.append([.init(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped), id: 4)]))
+        XCTAssertEqual(Set(try XCTUnwrap(batch.drain()).paths.map(\.path)), [root.path, second.path])
+    }
+
+    func testEventBatchCapacityFlushesAllPathsWithoutBroadeningTheScan() throws {
+        let root = URL(fileURLWithPath: "/Fixture/Documents", isDirectory: true)
+        var batch = FileSearchEventBatch(roots: [.init(url: root, scope: .files)], policy: .init(paths: []))
+        let count = FileSearchBackgroundIndexerConfiguration.standard.dirtyPathLimit
+        let events: [FileSearchFileEvent] = (0...count).map {
+            .init(path: root.path + "/file\($0)", flags: 0, id: UInt64($0))
+        }
+        XCTAssertTrue(batch.append(events))
+        let delivery = try XCTUnwrap(batch.drain())
+        XCTAssertEqual(Set(delivery.paths.map(\.path)), Set(events.map(\.path)))
+        XCTAssertEqual(delivery.cursor, UInt64(count))
+    }
+
+    func testMonitoredAuditRotatesOneStaleRootAcrossRestartsWithoutAdvancingGlobalFullDate() async throws {
+        let context = makeContext()
+        let roots = ["A", "B"].map {
+            FileSearchBackgroundRoot(url: context.directory.appendingPathComponent($0, isDirectory: true), scope: .files)
+        }
+        let suite = "PEEK-Rotation-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        let old = Date().timeIntervalSince1970 - config.fullIndexInterval - 1000
+        UserDefaults(suiteName: suite)?.set(old, forKey: config.lastFullIndexDefaultsKey)
+        let initial = FileSearchIndexStore(databaseURL: context.databaseURL)
+        for root in roots {
+            try FileManager.default.createDirectory(at: root.url, withIntermediateDirectories: true)
+            let token = try await initial.beginRootGeneration(rootURL: root.url)
+            try await initial.commitRootGeneration(token)
+            try Data([1]).write(to: root.url.appendingPathComponent("unseen.txt"))
+        }
+        await initial.close()
+        var sql: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &sql), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(sql, "UPDATE roots SET last_success=\(old)", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(sql)
+        for i in 1...3 {
+            let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+            let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { _ in
+                .init(roots: roots)
+            }, auditRoots: { try await store.rootStatuses() },
+               activityGate: .init(), indexerConfiguration: indexingTestConfiguration,
+               coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+            await coordinator.setEventMonitoringAvailable(true)
+            let result = await coordinator.runNow()
+            if i <= roots.count {
+                XCTAssertEqual(result, .completed(mode: .full, roots: 1, items: 2))
+            } else {
+                XCTAssertEqual(result, .noChanges)
+            }
+            let statuses = try await store.rootStatuses()
+            XCTAssertEqual(statuses.filter { ($0.lastSuccessfulIndexAt?.timeIntervalSince1970 ?? 0) > old + 1 }.count,
+                           min(i, roots.count))
+            XCTAssertEqual(UserDefaults(suiteName: suite)?.double(forKey: config.lastFullIndexDefaultsKey), old)
+            await store.close()
+        }
+    }
+}
+
+extension FileSearchTests {
+    func testPrebatchedEventStartsWithoutPayingTheCoalescingDelayTwice() async throws {
+        let context = makeContext()
+        let root = context.directory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let initial = try await store.beginRootGeneration(rootURL: root)
+        try await store.commitRootGeneration(initial)
+        let suite = "PEEK-Prebatched-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        var config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        config.fileEventDelay = .seconds(30)
+        let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(), indexerConfiguration: indexingTestConfiguration,
+           coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let firstDelay = await coordinator.eventIngestDelay()
+        XCTAssertEqual(firstDelay, .seconds(30))
+        let file = root.appendingPathComponent("gone.txt")
+        try await store.recordFileEvents([file], cursor: 10)
+        await coordinator.start()
+        await coordinator.fileEventsDidArrive(prebatched: true)
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while try await store.dirtyRevision(for: file.path) != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await coordinator.stop()
+        let remaining = try await store.dirtyPaths()
+        XCTAssertTrue(remaining.isEmpty)
+        await store.close()
+    }
+
+    func testStartupPrioritizesReplayWhenPeriodicAuditIsDueAndStreamIsOpening() async throws {
+        let context = makeContext()
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let initial = try await store.beginRootGeneration(rootURL: context.directory)
+        try await store.commitRootGeneration(initial)
+        let suite = "PEEK-WatchOpening-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 1)
+        UserDefaults(suiteName: suite)?.set(Date().timeIntervalSince1970 - config.fullIndexInterval - 10,
+                                            forKey: config.lastFullIndexDefaultsKey)
+        let modes = FileSearchIndexModeRecorder()
+        let acquired = expectation(description: "Startup reconciles roots")
+        let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { mode in
+            await modes.record(mode)
+            acquired.fulfill()
+            throw CancellationError()
+        }, auditRoots: { try await store.rootStatuses() }, activityGate: .init(),
+           indexerConfiguration: indexingTestConfiguration, coordinatorConfiguration: config,
+           userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        await coordinator.start()
+        await fulfillment(of: [acquired], timeout: 5)
+        await coordinator.stop()
+        let recorded = await modes.recordedModes()
+        XCTAssertEqual(recorded, [.incremental])
+        await store.close()
+    }
+}
+
+extension FileSearchTests {
+    func testRootAuditsRotatePastBusyAndDelayedRootsAndYieldToNewRootRecovery() async throws {
+        let context = makeContext()
+        let roots = ["Owner", "Owner/Busy", "Healthy", "Delayed", "New"].map {
+            FileSearchBackgroundRoot(url: context.directory.appendingPathComponent($0, isDirectory: true), scope: .files)
+        }
+        let suite = "PEEK-AuditFairness-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        let old = Date().timeIntervalSince1970 - config.fullIndexInterval - 1000
+        UserDefaults(suiteName: suite)?.set(old, forKey: config.lastFullIndexDefaultsKey)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        for (i, root) in roots.enumerated() {
+            try FileManager.default.createDirectory(at: root.url, withIntermediateDirectories: true)
+            let token = try await store.beginRootGeneration(rootURL: root.url)
+            if i < 3 { try await store.commitRootGeneration(token) }
+            else { try await store.abortRootGeneration(token) }
+        }
+        var sql: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &sql), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(sql, "UPDATE roots SET last_success=\(old) WHERE active_generation IS NOT NULL",
+                                    nil, nil, nil), SQLITE_OK)
+        sqlite3_close(sql)
+        // Simulate interruption between BEGIN and the first durable checkpoint.
+        _ = try await store.beginComparison(rootURL: roots[2].url)
+        try await store.deferRetry(roots[3].url)
+        let busy = roots[1].url.appendingPathComponent("changed.txt")
+        try Data([1]).write(to: busy)
+        try await store.markDirty(busy)
+        let coordinator = FileSearchIndexCoordinator(sink: store, rootProvider: { _ in
+            .init(roots: roots)
+        }, auditRoots: { try await store.rootStatuses() },
+           activityGate: .init(), indexerConfiguration: indexingTestConfiguration,
+           coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        await coordinator.setEventMonitoringAvailable(true)
+        let first = await coordinator.runNow()
+        guard case .completed(.full, 1, _) = first else { return XCTFail("Clean audit blocked: \(first)") }
+        let second = await coordinator.runNow()
+        guard case .completed(.incremental, _, _) = second else { return XCTFail("New root starved: \(second)") }
+        let added = try await store.hasUnindexedRoots([roots[4].url])
+        XCTAssertFalse(added)
+        try await store.markDirty(busy)
+        let third = await coordinator.runNow()
+        guard case .completed(.full, 1, _) = third else { return XCTFail("Second audit blocked: \(third)") }
+        let statuses = try await store.rootStatuses()
+        let audited = Set(statuses.filter { ($0.lastSuccessfulIndexAt?.timeIntervalSince1970 ?? 0) > old + 1 }
+            .map(\.rootPath))
+        XCTAssertEqual(audited, [roots[0].url.path, roots[2].url.path, roots[4].url.path])
+        let dirty = try await store.dirtyPaths()
+        XCTAssertEqual(Set(dirty.map(\.path)), [busy.path, roots[3].url.path])
+        await store.close()
+    }
+
+    func testApplicationInterruptingOneAuditResumesOnlyItsCheckpoint() async throws {
+        let context = makeContext()
+        let suite = "PEEK-AuditPreemption-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let first = context.directory.appendingPathComponent("Audit", isDirectory: true)
+        let second = context.directory.appendingPathComponent("Other", isDirectory: true)
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        for root in [first, second] {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let token = try await store.beginRootGeneration(rootURL: root)
+            try await store.commitRootGeneration(token)
+        }
+        for i in 0..<40 { try Data().write(to: first.appendingPathComponent("sample-\(i)")) }
+        var config = FileSearchIndexCoordinatorConfiguration(schedulerIdentifier: suite, firstRunDelay: 120)
+        config.fileEventDelay = .milliseconds(30)
+        let old = Date().timeIntervalSince1970 - config.fullIndexInterval - 1000
+        UserDefaults(suiteName: suite)?.set(old, forKey: config.lastFullIndexDefaultsKey)
+        var sql: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(context.databaseURL.path, &sql), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(sql, "UPDATE roots SET last_success=\(old) WHERE root_path LIKE '%/Audit'",
+                                    nil, nil, nil), SQLITE_OK)
+        sqlite3_close(sql)
+        let modes = FileSearchIndexModeRecorder()
+        let checkpoint = expectation(description: "Audit has a durable cursor")
+        let sink = ObservingBackgroundIndexSink(store: store, afterUpsert: { token in
+            if token.rootPath == first.path, await modes.recordedModes() == [.full] {
+                checkpoint.fulfill()
+                try await Task.sleep(for: .seconds(15))
+            }
+        })
+        var indexing = indexingTestConfiguration
+        indexing.initialMicroBatchSize = 32
+        let coordinator = FileSearchIndexCoordinator(sink: sink, rootProvider: { mode in
+            await modes.record(mode)
+            return .init(roots: [.init(url: first, scope: .files), .init(url: second, scope: .files)])
+        }, auditRoots: { try await store.rootStatuses() },
+           activityGate: .init(requiredIdleDuration: 0), indexerConfiguration: indexing,
+           coordinatorConfiguration: config, userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        await coordinator.setEventMonitoringAvailable(true)
+        await coordinator.start()
+        let running = Task { await coordinator.runNow() }
+        await fulfillment(of: [checkpoint], timeout: 5)
+        let app = second.appendingPathComponent("Gone.app")
+        try await store.markDirty(app)
+        await coordinator.fileEventsDidArrive(applicationPaths: [app.path])
+        let interrupted = await running.value
+        XCTAssertEqual(interrupted, .deferred)
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while try await !store.dirtyPaths().isEmpty, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await coordinator.stop()
+        let recorded = await modes.recordedModes()
+        XCTAssertEqual(recorded, [.full, .incremental, .incremental])
+        let remaining = try await store.dirtyPaths()
+        XCTAssertTrue(remaining.isEmpty)
+        let count = try await store.committedItemCount()
+        XCTAssertEqual(count, 41)
+        XCTAssertEqual(UserDefaults(suiteName: suite)?.double(forKey: config.lastFullIndexDefaultsKey), old)
+        await store.close()
+    }
+}
+
+extension FileSearchTests {
+    func testOrderedScanSealsOnlyVerifiedSpansAcrossReopenAndByteOrderGaps() async throws {
+        let ctx = makeContext()
+        let root = ctx.directory
+        let store = FileSearchIndexStore(databaseURL: ctx.databaseURL)
+        let rows = ["a", "a-b", "a/x", "a/y", "b", "c", "d", "end"].map {
+            item(path: root.path + "/" + $0, name: $0, kind: .file)
+        }
+        let seed = try await store.beginRootGeneration(rootURL: root)
+        try await store.upsert(rows, in: seed)
+        try await store.commitRootGeneration(seed)
+        let token = try await store.beginComparison(rootURL: root)
+        // a-b sorts before a/x in SQLite. Omitting a-b must split the proof.
+        var window = try await store.scanWindow([rows[0].id, rows[2].id], token: token)
+        XCTAssertEqual(window.spans.count, 2)
+        let checkpoint = FileSearchScanCheckpoint(
+            token: token, target: root.path, scope: FileSearchBackgroundRootScope.files.rawValue,
+            excludedSubtrees: [], exclusions: .init(paths: []), lastPath: rows[2].id,
+            descend: false, indexed: 2, statistics: .init(indexedFiles: 2),
+            coverage: window.spans.popLast(), hasChangesTable: true)
+        try await store.stageChanges([], window: window, checkpoint: checkpoint)
+        await store.close()
+        let resumed = FileSearchIndexStore(databaseURL: ctx.databaseURL)
+        let saved = try await resumed.checkpoint(forRoot: root.path)
+        XCTAssertEqual(saved?.coverage?.first, rows[2].id)
+        let tail = try await resumed.scanWindow([rows[6].id, rows[3].id, rows[4].id],
+                                               token: token, continuing: saved?.coverage)
+        XCTAssertEqual(tail.spans.count, 2)
+        XCTAssertEqual(tail.spans.first?.last, rows[4].id)
+        try await resumed.stageChanges([], window: tail, checkpoint: nil)
+        try await resumed.commitRootGeneration(token)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries", at: ctx.databaseURL), 5)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE display_name IN ('a-b','c','end')",
+                                       at: ctx.databaseURL), 0)
+        await resumed.close()
+    }
+
+    func testDiffPublishesMetadataWithoutReindexAndRollsBackEveryTable() async throws {
+        let ctx = makeContext()
+        let root = ctx.directory
+        let store = FileSearchIndexStore(databaseURL: ctx.databaseURL)
+        let seed = try await store.beginRootGeneration(rootURL: root)
+        let file = item(path: root.path + "/one", name: "one", kind: .file)
+        let second = item(path: root.path + "/two", name: "two", kind: .file)
+        try await store.upsert([file], in: seed)
+        try await store.commitRootGeneration(seed)
+        let token = try await store.beginComparison(rootURL: root)
+        let window = try await store.scanWindow([file.id, second.id], token: token)
+        let patch = FileSearchMetadataChange(path: file.id, type: "text", hidden: false, size: 42,
+                                              created: nil, modified: nil, opened: Date(timeIntervalSince1970: 33))
+        try await store.stageChanges([.metadata(patch),.replace(second)], window: window, checkpoint: nil)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries", at: ctx.databaseURL), 1)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(ctx.databaseURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TRIGGER no_reinsert BEFORE INSERT ON entries WHEN NEW.display_name='one'
+            BEGIN SELECT RAISE(ABORT,'unchanged search keys'); END;
+            CREATE TRIGGER no_move BEFORE UPDATE OF generation,normalized_name ON entries WHEN OLD.display_name='one'
+            BEGIN SELECT RAISE(ABORT,'metadata moved'); END;
+            CREATE TRIGGER fail_publish BEFORE DELETE ON scan_changes
+            BEGIN SELECT RAISE(ABORT,'forced rollback'); END;
+            """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        do { try await store.commitRootGeneration(token); XCTFail("failed publication committed") }
+        catch is FileSearchIndexStoreError {}
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE file_size=42 OR display_name='two'",
+                                       at: ctx.databaseURL), 0)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_changes", at: ctx.databaseURL), 2)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER fail_publish", nil, nil, nil), SQLITE_OK)
+        try await store.commitRootGeneration(token)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE (file_size=42 AND last_opened_at=33) OR display_name='two'",
+                                       at: ctx.databaseURL), 2)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_changes", at: ctx.databaseURL), 0)
+        await store.close()
+    }
+
+    func testForegroundDeleteWinsAgainstPrefetchedBatchAndReconcilesRootCounts() async throws {
+        let ctx = makeContext()
+        let root = ctx.directory
+        let writer = FileSearchIndexStore(databaseURL: ctx.databaseURL)
+        let ui = FileSearchIndexStore(databaseURL: ctx.databaseURL)
+        let seed = try await writer.beginRootGeneration(rootURL: root)
+        let file = item(path: root.path + "/outdated", name: "outdated", kind: .file)
+        try await writer.upsert([file], in: seed)
+        try await writer.commitRootGeneration(seed)
+        let token = try await writer.beginComparison(rootURL: root)
+        let window = try await writer.scanWindow([file.id], token: token)
+        try await ui.removePath(file.url)
+        try await writer.stageChanges([.replace(file)], window: window, checkpoint: nil)
+        try await writer.commitRootGeneration(token, statistics: .init(indexedFiles: 1))
+        let n = try await writer.committedItemCount()
+        let pending = try await writer.dirtyRevision(for: file.id)
+        XCTAssertEqual(n, 0)
+        XCTAssertNotNil(pending)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries", at: ctx.databaseURL), 0)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM scan_overrides", at: ctx.databaseURL), 0)
+        await writer.close()
+        await ui.close()
+    }
+}
+
+extension FileSearchTests {
+    func testDirectoryDeltaUpdatesCountsAndSearchAcrossDeletionRenameAndKindChange() async throws {
+        let context = makeContext()
+        let fm = FileManager.default
+        let root = context.directory
+        let subdir = root.appendingPathComponent("module", isDirectory: true)
+        let a = subdir.appendingPathComponent("a", isDirectory: true)
+        try fm.createDirectory(at: a, withIntermediateDirectories: true)
+        let old = a.appendingPathComponent("old.txt")
+        let gap = subdir.appendingPathComponent("a-b")
+        let gone = subdir.appendingPathComponent("a.c")
+        let kept = subdir.appendingPathComponent("a+keep")
+        let new = subdir.appendingPathComponent("新名称.txt")
+        for file in [old, gap, gone, kept] { try Data("abc".utf8).write(to: file) }
+        let store = FileSearchIndexStore(databaseURL: context.databaseURL)
+        let indexer = FileSearchBackgroundIndexer(sink: store, rootProvider: { _ in
+            .init(roots: [.init(url: root, scope: .files)])
+        }, activityGate: .init(requiredIdleDuration: 0), configuration: indexingTestConfiguration,
+           initialIndexProgress: .init())
+        let full = await indexer.run(mode: .full)
+        guard case .completed = full else { return XCTFail("initial: \(full)") }
+        try fm.moveItem(at: old, to: new)
+        try fm.removeItem(at: gone)
+        try fm.removeItem(at: gap)
+        try fm.createDirectory(at: gap, withIntermediateDirectories: false)
+        try Data("more contents".utf8).write(to: kept)
+        try await store.recordFileEvents([subdir], cursor: 7)
+        let changed = await indexer.run(mode: .incremental, trigger: .fileEvents)
+        guard case .completed = changed else { return XCTFail("delta: \(changed)") }
+        let state = try await store.metadata()
+        XCTAssertEqual(state.statistics.indexedFiles, 2)
+        XCTAssertEqual(state.statistics.indexedFolders, 4)
+        let found = try await store.query(.init(query: "新名称", includeHidden: true))
+        XCTAssertTrue(found.results.contains { $0.item.id == new.standardizedFileURL.path })
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE display_name IN ('old.txt','a.c')",
+                                       at: context.databaseURL), 0)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM entries WHERE file_size=13 AND display_name='a+keep'",
+                                       at: context.databaseURL), 1)
+        XCTAssertEqual(try indexScalar("SELECT count(*) FROM dirty_paths", at: context.databaseURL), 0)
+        await store.close()
     }
 }

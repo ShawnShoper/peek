@@ -78,14 +78,15 @@ actor ScreenshotImageEncodingWorker {
 
     func encodeClipboardPayloads(from image: CGImage) throws -> ScreenshotEncodedPayloads {
         try Task.checkCancellation()
-        let png = try encodedData(from: image, type: .png)
+        // Drain temporary ImageIO buffers before materializing the next format.
+        let png = try autoreleasepool { try encodedData(from: image, type: .png) }
         try Task.checkCancellation()
         // TIFF is useful for compatibility but often much larger than PNG. Do
         // not materialize a second full payload for large/long screenshots.
         let tiff = Self.shouldEncodeTIFF(
             pixelWidth: image.width,
             pixelHeight: image.height
-        ) ? try? encodedData(from: image, type: .tiff) : nil
+        ) ? autoreleasepool { try? encodedData(from: image, type: .tiff) } : nil
         return ScreenshotEncodedPayloads(png: png, tiff: tiff)
     }
 

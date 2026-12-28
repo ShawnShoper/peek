@@ -15,17 +15,33 @@ struct FileSearchPreparedItem: Sendable {
     init(item: FileSearchItem) {
         self.item = item
         normalizedName = FileSearchMatcher.normalize(item.displayName)
-        normalizedPath = FileSearchMatcher.normalize(item.url.path)
+        normalizedPath = FileSearchMatcher.normalize(item.id)
 
-        let pinyin = FileSearchMatcher.pinyin(item.displayName)
+        // Latin transliteration and combining-mark removal are identity
+        // operations for ASCII. Keep exactly the same folded key.
+        let isASCII = item.displayName.utf8.allSatisfy { $0 < 128 }
+        let pinyin = isASCII ? normalizedName : FileSearchMatcher.pinyin(item.displayName)
         compactPinyin = pinyin.replacingOccurrences(of: " ", with: "")
         pinyinInitials = pinyin
             .split(separator: " ")
             .compactMap(\.first)
             .map(String.init)
             .joined()
-        wordInitials = FileSearchMatcher.wordInitials(item.displayName)
+        // Without a camel-case boundary, ASCII word initials are already
+        // available. Avoid a second regex and normalization for every file.
+        let bytes = item.displayName.utf8
+        let needsSplit = !isASCII || zip(bytes, bytes.dropFirst()).contains { left, right in
+            (97...122 ~= left || 48...57 ~= left) && 65...90 ~= right
+        }
+        wordInitials = needsSplit ? FileSearchMatcher.wordInitials(item.displayName) : pinyinInitials
 
+        guard !item.searchAliases.isEmpty else {
+            normalizedAliasNames = ""
+            compactAliasPinyin = ""
+            aliasPinyinInitials = ""
+            aliasWordInitials = ""
+            return
+        }
         let aliases = FileSearchMatcher.uniqueAliases(
             item.searchAliases,
             excluding: item.displayName
@@ -80,6 +96,13 @@ struct FileSearchPreparedItem: Sendable {
 }
 
 enum FileSearchMatcher {
+    // Keep the existing normalized key through every trim and final sort.
+    private struct Match {
+        let item: FileSearchItem
+        let normalizedName: String
+        let score: Double
+    }
+
     static func rank(
         _ items: some Sequence<FileSearchPreparedItem>,
         request: FileSearchRequest
@@ -92,7 +115,7 @@ enum FileSearchMatcher {
         // The all-results experience is deliberately grouped: applications
         // are always shown before documents, while relevance remains the
         // primary ordering inside each group.
-        var matches: [FileSearchResult] = []
+        var matches: [Match] = []
         let trimThreshold = max(request.limit * 8, 256)
         for prepared in items {
             guard request.includeHidden || !prepared.item.isHidden else {
@@ -102,29 +125,23 @@ enum FileSearchMatcher {
                     || prepared.item.kind.category == request.category else {
                 continue
             }
+            let relevance: Double
             if normalizedQuery.isEmpty {
-                matches.append(
-                    FileSearchResult(item: prepared.item, score: 0)
-                )
-                trimIfNeeded(
-                    matches: &matches,
-                    limit: request.limit,
-                    threshold: trimThreshold,
-                    applicationsFirst: request.category == .all
-                )
-                continue
+                relevance = 0
+            } else {
+                guard let value = score(
+                    prepared,
+                    normalizedQuery: normalizedQuery,
+                    compactQuery: compactQuery,
+                    tokens: tokens
+                ) else { continue }
+                relevance = value
             }
-            guard let score = score(
-                prepared,
-                normalizedQuery: normalizedQuery,
-                compactQuery: compactQuery,
-                tokens: tokens
-            ) else {
-                continue
-            }
-            matches.append(
-                FileSearchResult(item: prepared.item, score: score)
-            )
+            matches.append(Match(
+                item: prepared.item,
+                normalizedName: prepared.normalizedName,
+                score: relevance
+            ))
             trimIfNeeded(
                 matches: &matches,
                 limit: request.limit,
@@ -140,11 +157,13 @@ enum FileSearchMatcher {
                 applicationsFirst: request.category == .all
             )
         }
-        return Array(matches.prefix(request.limit))
+        return matches.prefix(request.limit).map {
+            FileSearchResult(item: $0.item, score: $0.score)
+        }
     }
 
     private static func trimIfNeeded(
-        matches: inout [FileSearchResult],
+        matches: inout [Match],
         limit: Int,
         threshold: Int,
         applicationsFirst: Bool
@@ -157,8 +176,8 @@ enum FileSearchMatcher {
     }
 
     private static func isOrderedBefore(
-        _ lhs: FileSearchResult,
-        _ rhs: FileSearchResult,
+        _ lhs: Match,
+        _ rhs: Match,
         applicationsFirst: Bool
     ) -> Bool {
         if applicationsFirst {
@@ -168,9 +187,7 @@ enum FileSearchMatcher {
                 return lhsIsApplication
             }
         }
-        let lhsName = normalize(lhs.item.displayName)
-        let rhsName = normalize(rhs.item.displayName)
-        if lhsName == rhsName, lhs.item.kind != rhs.item.kind {
+        if lhs.normalizedName == rhs.normalizedName, lhs.item.kind != rhs.item.kind {
             return lhs.item.kind.rawValue < rhs.item.kind.rawValue
         }
         if lhs.score != rhs.score { return lhs.score > rhs.score }
@@ -267,10 +284,28 @@ enum FileSearchMatcher {
     }
 
     static func normalize(_ value: String) -> String {
-        value
+        // ASCII needs no width or diacritic folding. Uppercase I can fold
+        // to a dotless i in some locales, so keep the system path for it.
+        let plainASCII = value.utf8.allSatisfy { $0 < 128 && $0 != 73 }
+        let folded = plainASCII ? value : value
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
             .lowercased()
-            .replacingOccurrences(
+        if plainASCII || folded.utf8.allSatisfy({ $0 < 128 }) {
+            var key: [UInt8] = []
+            key.reserveCapacity(folded.utf8.count)
+            var space = false
+            for byte in folded.utf8 {
+                switch byte {
+                case 65...90, 97...122, 48...57, 46, 95, 45:
+                    if space { key.append(32) }
+                    space = false
+                    key.append(65...90 ~= byte ? byte + 32 : byte)
+                default: space = !key.isEmpty
+                }
+            }
+            return String(decoding: key, as: UTF8.self)
+        }
+        return folded.replacingOccurrences(
                 of: "[^\\p{L}\\p{N}._-]+",
                 with: " ",
                 options: .regularExpression

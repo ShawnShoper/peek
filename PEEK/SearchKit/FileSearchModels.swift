@@ -49,11 +49,14 @@ struct FileSearchItem: Identifiable, Hashable, Sendable {
         modifiedAt: Date? = nil,
         lastOpenedAt: Date? = nil,
         applicationVersion: String? = nil,
-        searchAliases: [String] = []
+        searchAliases: [String] = [],
+        indexedPath: String? = nil
     ) {
-        let standardizedURL = url.standardizedFileURL
-        id = standardizedURL.path
-        self.url = standardizedURL
+        // Only the walker can supply a path assembled from a standardized
+        // root and single directory components. Normalize external URLs here.
+        let resolved = indexedPath == nil ? url.standardizedFileURL : url
+        id = indexedPath ?? resolved.path
+        self.url = resolved
         self.displayName = displayName
         self.kind = kind
         self.typeDescription = typeDescription

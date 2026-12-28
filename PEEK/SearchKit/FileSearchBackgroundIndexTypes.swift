@@ -6,8 +6,8 @@ enum FileSearchBackgroundIndexMode: String, Sendable {
 }
 
 enum FileSearchIndexResourceProfile: Equatable, Sendable {
-    /// Full passes and unfinished roots use bounded acceleration; routine
-    /// maintenance of completed roots remains low impact.
+    /// Whole-root recovery is budgeted separately from leaf maintenance
+    /// and explicit user requests.
     case automatic
     /// Explicit user request. Performs a complete pass immediately with the
     /// bounded fast CPU and filesystem budgets.
@@ -61,6 +61,111 @@ typealias FileSearchBackgroundRootProvider = @Sendable (
     FileSearchBackgroundIndexMode
 ) async throws -> FileSearchBackgroundRootLease
 
+/// File names use the byte order of SQLite BINARY. Avoid both Unicode
+/// normalization and a per-byte Swift iterator for long shared path prefixes.
+enum FileSearchPathOrder {
+    static func compare(_ a: String, _ b: String) -> Int {
+        var left = a, right = b
+        return left.withUTF8 { lhs in
+            right.withUTF8 { rhs in
+                if let l = lhs.baseAddress, let r = rhs.baseAddress {
+                    let result = memcmp(l, r, min(lhs.count, rhs.count))
+                    if result != 0 { return Int(result) }
+                }
+                return lhs.count - rhs.count
+            }
+        }
+    }
+}
+
+/// Finder labels are expensive to resolve. They may be reused only for
+/// verified files or ordinary folders during recovery, never for app bundles.
+struct FileSearchCachedLabels: Sendable {
+    let name: String
+    let type: String
+    let size: Int64?
+    let created: Double
+    let modified: Double
+    let lastScan: Double
+    let kind: FileSearchItemKind
+    let isHidden: Bool
+    var opened: Double? = nil
+}
+
+/// An interval only covers adjacent rows verified against the active primary
+/// key, not adjacent visits in depth-first order.
+struct FileSearchScanSpan: Sendable, Codable {
+    let first: String
+    var last: String
+}
+
+struct FileSearchScanWindow: Sendable {
+    let token: FileSearchRootGeneration
+    let labels: [FileSearchCachedLabels?]
+    var spans: [FileSearchScanSpan]
+}
+
+struct FileSearchMetadataChange: Sendable {
+    let path: String
+    let type: String
+    let hidden: Bool
+    let size: Int64?
+    let created: Date?
+    let modified: Date?
+    let opened: Date?
+}
+
+enum FileSearchScanChange: Sendable {
+    case metadata(FileSearchMetadataChange)
+    case replace(FileSearchItem)
+}
+
+/// A store with ordered active rows can reconcile one bounded window without
+/// probing the same keys again or preparing search keys for unchanged rows.
+protocol FileSearchComparisonSink: Sendable {
+    func scanWindow(_ paths: [String], token: FileSearchRootGeneration,
+                    continuing span: FileSearchScanSpan?) async throws -> FileSearchScanWindow
+    func stageChanges(_ changes: [FileSearchScanChange], window: FileSearchScanWindow,
+                      checkpoint: FileSearchScanCheckpoint?) async throws
+}
+
+/// Stored atomically with a batch. The cursor uses a deterministic depth-first
+/// traversal, never an offset into an unspecified filesystem enumeration order.
+struct FileSearchScanCheckpoint: Codable, Sendable {
+    let token: FileSearchRootGeneration
+    let target: String
+    let scope: Int
+    let excludedSubtrees: [String]
+    let exclusions: FileSearchExclusionPolicy
+    let lastPath: String
+    let descend: Bool
+    var indexed: Int
+    var statistics: FileSearchRootCommitStatistics
+    var inaccessiblePaths: [String]? = nil
+    // The last contiguous verified stretch travels with the durable cursor.
+    // Seal it into scan_ranges only on a gap or at the end of the walk.
+    var coverage: FileSearchScanSpan? = nil
+    var hasChangesTable: Bool? = nil
+}
+
+enum FileSearchCleanup {
+    static let maximumBatchSize = 2_048
+}
+
+/// Read before filesystem access. Slots preserve SQLite's bytewise path
+/// identity even when two canonically equivalent names compare equal in Swift.
+struct FileSearchLeafSnapshot: Sendable {
+    let generation: Int64
+    let revisions: [Int64?]
+}
+
+struct FileSearchLeafChange: Sendable {
+    let path: String
+    let revision: Int64
+    /// nil means ENOENT, never a failed metadata or permission check.
+    let item: FileSearchItem?
+}
+
 /// Narrow adapter boundary between the scheduler/scanner and the SQLite
 /// generation store. A root's old generation stays queryable until `commit`.
 protocol FileSearchBackgroundIndexSink: Sendable {
@@ -72,13 +177,27 @@ protocol FileSearchBackgroundIndexSink: Sendable {
     func commitSubtreeGeneration(_ token: FileSearchRootGeneration, path: String) async throws
     func hasReachedLimit() async throws -> Bool
     func beginRootGeneration(rootURL: URL) async throws -> FileSearchRootGeneration
+    func beginComparison(rootURL: URL) async throws -> FileSearchRootGeneration
+    func readyDirtyPaths(limit: Int) async throws -> [URL]
+    func postponeRetry(_ url: URL) async throws
+    func isRetryDelayed(_ url: URL) async throws -> Bool
     func upsert(
         _ items: [FileSearchItem],
         in token: FileSearchRootGeneration
     ) async throws
+    func leafSnapshot(_ paths: [String], under root: String) async throws -> FileSearchLeafSnapshot?
+    /// Returns handled slots. Directory/package transitions require a subtree scan.
+    func applyLeafBatch(_ changes: [FileSearchLeafChange], under root: String,
+                        generation: Int64, maximumIndexedItems: Int) async throws -> IndexSet
+    /// Same order as the requested paths, with nil for each cache miss.
+    func cachedLabels(for paths: [String], root: String) async throws -> [FileSearchCachedLabels?]
+    func checkpoint(forRoot path: String) async throws -> FileSearchScanCheckpoint?
+    func upsert(_ items: [FileSearchItem], in token: FileSearchRootGeneration,
+                checkpoint: FileSearchScanCheckpoint?) async throws
     func preserveCommittedEntries(
         under path: String,
         excluding excludedPaths: [String],
+        excludeDevelopmentCaches: Bool,
         in token: FileSearchRootGeneration,
         afterPath: String?,
         limit: Int
@@ -121,6 +240,7 @@ struct FileSearchBackgroundIndexerConfiguration: Sendable {
     var initialTargetCPUFraction: Double
     var incrementalMaximumEntriesPerSecond: Double
     var initialMaximumEntriesPerSecond: Double
+    var recoveryTargetCPUFraction: Double
     var initialUserIdleDuration: TimeInterval
     var userIdleDuration: TimeInterval
     var maximumActivityPause: TimeInterval
@@ -129,9 +249,10 @@ struct FileSearchBackgroundIndexerConfiguration: Sendable {
     init(
         maximumIndexedItems: Int = 1_000_000,
         microBatchSize: Int = 24,
-        targetCPUFraction: Double = 0.006,
+        targetCPUFraction: Double = 0.004,
         initialMicroBatchSize: Int = 128,
         initialTargetCPUFraction: Double = 0.20,
+        recoveryTargetCPUFraction: Double = 0.095,
         incrementalMaximumEntriesPerSecond: Double = 160,
         initialMaximumEntriesPerSecond: Double = 5_000,
         initialUserIdleDuration: TimeInterval? = 0,
@@ -147,6 +268,7 @@ struct FileSearchBackgroundIndexerConfiguration: Sendable {
             max(initialTargetCPUFraction, 0.01),
             0.25
         )
+        self.recoveryTargetCPUFraction = min(max(recoveryTargetCPUFraction, 0.01), self.initialTargetCPUFraction)
         self.incrementalMaximumEntriesPerSecond = min(
             max(incrementalMaximumEntriesPerSecond, 20),
             500
@@ -197,6 +319,7 @@ struct FileSearchInitialIndexProgressSnapshot: Equatable, Sendable {
     let recentPaths: [String]
     let failureMessage: String?
     var hasCapacityWarning = false
+    var isStreaming = false
 
     init(
         phase: FileSearchInitialIndexProgressPhase,
@@ -222,9 +345,8 @@ struct FileSearchInitialIndexProgressSnapshot: Equatable, Sendable {
         self.failureMessage = failureMessage
     }
 
-    /// Counting is intentionally indeterminate. Once the count pass finishes,
-    /// indexing uses the known work-item total and grows that denominator if
-    /// the second pass discovers newly-created items.
+    /// A single-pass scan has no denominator. Never display a fabricated
+    /// percentage or ETA based on the entries seen so far.
     var fractionCompleted: Double? {
         switch phase {
         case .scheduled:
@@ -232,6 +354,7 @@ struct FileSearchInitialIndexProgressSnapshot: Equatable, Sendable {
         case .counting:
             return nil
         case .indexingApplications, .indexingFiles:
+            if isStreaming { return nil }
             if discoveredItems > 0 {
                 return min(
                     0.995,
@@ -252,6 +375,7 @@ struct FileSearchInitialIndexProgressSnapshot: Equatable, Sendable {
     /// SwiftUI search window every polling tick.
     func hasSamePresentation(as other: Self) -> Bool {
         phase == other.phase
+            && isStreaming == other.isStreaming
             && hasCapacityWarning == other.hasCapacityWarning
             && completedRoots == other.completedRoots
             && totalRoots == other.totalRoots
@@ -313,7 +437,7 @@ struct FileSearchInitialIndexProgressSnapshot: Equatable, Sendable {
         case .counting:
             return compactCountingDetail()
         case .indexingApplications, .indexingFiles:
-            return compactIndexingDetail()
+            return isStreaming ? streamingDetail : compactIndexingDetail()
         case .waitingToRetry:
             return L10n.tr("稍后自动重试")
         case .failed:
@@ -362,8 +486,13 @@ struct FileSearchInitialIndexProgressSnapshot: Equatable, Sendable {
         )
     }
 
+    private var streamingDetail: String {
+        L10n.tr("已索引 %lld 项 · 目录 %d/%d", Int64(indexedItems), min(totalRoots, completedRoots + 1), totalRoots)
+    }
+
     private func activeStatus(prefix: String) -> String {
         let root = currentRootName.map { " · \($0)" } ?? ""
+        if isStreaming { return "\(prefix)\(root) · \(streamingDetail)" }
         let counts = discoveredItems > 0
             ? L10n.tr(
                 "，已处理 %lld / %lld 项",
@@ -505,6 +634,7 @@ actor FileSearchInitialIndexProgressTracker {
     }
 
     private var state: State = .inactive
+    private var isStreaming = false
     private var hasCapacityWarning = false
     private var recentPaths: [String] = []
     private var rootCheckpoint: (total: Int, encountered: Int, processed: Int, counted: Int)?
@@ -536,7 +666,7 @@ actor FileSearchInitialIndexProgressTracker {
 
     func beginIndexing(
         rootCount: Int,
-        totalItemCount: Int,
+        totalItemCount: Int? = nil,
         phase: FileSearchInitialIndexProgressPhase = .indexingApplications
     ) {
         guard rootCount > 0 else {
@@ -546,12 +676,13 @@ actor FileSearchInitialIndexProgressTracker {
         }
         recentPaths.removeAll(keepingCapacity: true)
         rootCheckpoint = nil
+        isStreaming = totalItemCount == nil
         state = .indexing(
             startedAt: ProcessInfo.processInfo.systemUptime,
             phase: phase,
             completedRoots: 0,
             totalRoots: rootCount,
-            totalItems: max(0, totalItemCount),
+            totalItems: max(0, totalItemCount ?? 0),
             encounteredItems: 0,
             processedItems: 0,
             currentRootName: nil
@@ -830,10 +961,10 @@ actor FileSearchInitialIndexProgressTracker {
             let elapsed = max(0.25, ProcessInfo.processInfo.systemUptime - startedAt)
             let observedRate = Double(processedItems) / elapsed
             let remainingItems = max(0, totalItems - processedItems)
-            let remaining = observedRate > 0
+            let remaining = !isStreaming && observedRate > 0
                 ? max(1, Double(remainingItems) / observedRate)
                 : nil
-            return FileSearchInitialIndexProgressSnapshot(
+            var snapshot = FileSearchInitialIndexProgressSnapshot(
                 phase: phase,
                 completedRoots: completedRoots,
                 totalRoots: totalRoots,
@@ -844,6 +975,8 @@ actor FileSearchInitialIndexProgressTracker {
                 currentRootName: currentRoot,
                 recentPaths: recentPaths
             )
+            snapshot.isStreaming = isStreaming
+            return snapshot
         case .waitingToRetry:
             return FileSearchInitialIndexProgressSnapshot(
                 phase: .waitingToRetry,

@@ -5,6 +5,38 @@ import XCTest
 @testable import PEEK
 
 final class ClipboardHistoryStoreTests: XCTestCase {
+    func testStoreReleasesDatabaseWhenExplicitCloseIsOmitted() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // macOS can keep a WAL file after closing it. Check actual handles to
+        // this test's unique directory, including the database, WAL and SHM.
+        func hasOpenDatabaseHandle() -> Bool {
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            for fd in 0..<getdtablesize() {
+                let status = path.withUnsafeMutableBytes { fcntl(fd, F_GETPATH, $0.baseAddress!) }
+                if status == 0, String(cString: path).contains("/\(root.lastPathComponent)/clipboard-history.sqlite3") {
+                    return true
+                }
+            }
+            return false
+        }
+        weak var released: ClipboardHistoryStore?
+        do {
+            let store = ClipboardHistoryStore(rootURL: root)
+            released = store
+            _ = try await store.loadRecords()
+            XCTAssertTrue(hasOpenDatabaseHandle())
+        }
+        XCTAssertNil(released)
+        XCTAssertFalse(hasOpenDatabaseHandle())
+
+        let reopened = ClipboardHistoryStore(rootURL: root)
+        _ = try await reopened.loadRecords()
+        await reopened.close()
+        await reopened.close()
+        XCTAssertFalse(hasOpenDatabaseHandle())
+    }
+
     func testStoreKeepsNewestOneHundredRecordsAndPayloads() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

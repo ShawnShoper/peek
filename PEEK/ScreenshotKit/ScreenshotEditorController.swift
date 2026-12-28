@@ -49,21 +49,21 @@ func screenshotInlineToolRequiresCapture(_ tool: ScreenshotAnnotationTool) -> Bo
 }
 
 @MainActor
-func screenshotRenderedInlineSelection(
+func screenshotInlineRenderWork(
     selectionRect: CGRect,
+    capturedRect: CGRect?,
     renderSelection: ((CGRect) throws -> NSImage)?,
     document: ScreenshotAnnotationDocument
-) throws -> NSImage {
-    let baseImage: NSImage
-    if let renderSelection {
-        baseImage = try renderSelection(selectionRect)
+) throws -> ScreenshotAnnotationRenderWork {
+    // The committed selection already owns a full-resolution bitmap. During
+    // a live drag the geometry can lead that bitmap, even for equal sizes.
+    let image: NSImage
+    if selectionRect != capturedRect, let renderSelection {
+        image = try renderSelection(selectionRect)
     } else {
-        baseImage = document.baseImage
+        image = document.baseImage
     }
-    guard let rendered = document.renderedImage(over: baseImage) else {
-        throw ScreenshotCaptureError.imageRenderingFailed
-    }
-    return rendered
+    return screenshotRenderWork(baseImage: image, document: document)
 }
 
 /// Writes eager PNG/TIFF payloads so the clipboard remains valid after the
@@ -465,7 +465,6 @@ private final class ScreenshotToolbarHoverTracker: NSResponder {
 @MainActor
 private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
     private let annotationDocument: ScreenshotAnnotationDocument
-    private var sourceImage: NSImage
     private let canvas: ScreenshotEditorCanvas
     private let canvasPanel: ScreenshotOverlayPanel
     private let toolbarPanel: ScreenshotOverlayPanel
@@ -518,7 +517,8 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
     private var ownsColorPanel = false
     private var originalColorPanelLevel: NSWindow.Level?
     private var didComplete = false
-    private var hasCapturedSelection: Bool
+    private var capturedSelectionRect: CGRect?
+    private var hasCapturedSelection: Bool { capturedSelectionRect != nil }
     private var captureTask: Task<Void, Never>?
     private var outputTask: Task<Void, Never>?
     private var outputGeneration: UUID?
@@ -542,7 +542,6 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
         completion: @escaping (NSImage?, CGRect) -> Void
     ) {
         annotationDocument = ScreenshotAnnotationDocument(baseImage: image)
-        sourceImage = (image.copy() as? NSImage) ?? image
         canvas = ScreenshotEditorCanvas(document: annotationDocument)
         selectionPreviewView = previewDisplay.map {
             ScreenshotFrozenSelectionPreviewView(
@@ -561,7 +560,7 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
         self.selectedTool = initialTool
         self.focusToolbarForUITesting = focusToolbarForUITesting
         self.completion = completion
-        hasCapturedSelection = captureSelection == nil
+        capturedSelectionRect = captureSelection == nil ? selectionRect : nil
 
         canvasPanel = ScreenshotOverlayPanel(
             contentRect: selectionRect,
@@ -608,11 +607,9 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard notification.object as AnyObject === toolbarPanel
-                || notification.object as AnyObject === canvasPanel else {
-            return
-        }
-        finish(with: nil, closePanels: false)
+        guard let panel = notification.object as? ScreenshotOverlayPanel,
+              panel === toolbarPanel || panel === canvasPanel else { return }
+        finish(with: nil, closing: panel)
     }
 
     private func configureCanvasPanel(selectionRect: CGRect) {
@@ -1578,7 +1575,7 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
         do {
             guard let renderSelection else { return }
             let updatedImage = try renderSelection(proposed)
-            sourceImage = (updatedImage.copy() as? NSImage) ?? updatedImage
+            capturedSelectionRect = proposed
             annotationDocument.replaceBaseImage(updatedImage)
             selectionPreviewView?.updateSelection(proposed)
             applySelectionFrame(proposed)
@@ -1653,9 +1650,13 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
 
     private func startQRCodeHintDetection() {
         qrDetectionTask?.cancel()
-        let image = sourceImage
         qrDetectionTask = Task { [weak self] in
             do {
+                // Avoid starting Vision or retaining a second source image
+                // for short selections that are moved, copied or cancelled.
+                try await Task.sleep(nanoseconds: 160_000_000)
+                guard let source = self?.annotationDocument.baseImage else { return }
+                let image = (source.copy() as? NSImage) ?? source
                 let containsQRCode = try await PEEKQRCodeService()
                     .containsQRCode(image: image)
                 try Task.checkCancellation()
@@ -1918,7 +1919,6 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
                 try Task.checkCancellation()
                 guard !didComplete else { return }
 
-                sourceImage = (payload.image.copy() as? NSImage) ?? payload.image
                 annotationDocument.replaceBaseImage(payload.image)
                 renderSelection = payload.renderSelection
                 selectionPreviewView = payload.previewDisplay.map {
@@ -1927,7 +1927,7 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
                         selectionRect: self.selectionRect
                     )
                 }
-                hasCapturedSelection = true
+                capturedSelectionRect = selectionRect
                 configureFrozenSelectionDrawers()
                 captureTask = nil
                 showEditorPanels()
@@ -1955,13 +1955,12 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
 
     private func makeCurrentRenderWork() throws -> ScreenshotAnnotationRenderWork {
         canvas.commitInlineTextEditing()
-        let baseImage: NSImage
-        if let renderSelection {
-            baseImage = try renderSelection(selectionRect)
-        } else {
-            baseImage = annotationDocument.baseImage
-        }
-        return screenshotRenderWork(baseImage: baseImage, document: annotationDocument)
+        return try screenshotInlineRenderWork(
+            selectionRect: selectionRect,
+            capturedRect: capturedSelectionRect,
+            renderSelection: renderSelection,
+            document: annotationDocument
+        )
     }
 
     private func startOutputOperation(
@@ -2052,7 +2051,7 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
         alert.beginSheetModal(for: toolbarPanel)
     }
 
-    private func finish(with image: NSImage?, closePanels: Bool = true) {
+    private func finish(with image: NSImage?, closing panel: ScreenshotOverlayPanel? = nil) {
         guard !didComplete else { return }
         didComplete = true
         captureTask?.cancel()
@@ -2082,14 +2081,10 @@ private final class ScreenshotInlineEditorSession: NSObject, NSWindowDelegate {
                 NSColorPanel.shared.level = originalColorPanelLevel
             }
         }
-        canvasPanel.delegate = nil
-        toolbarPanel.delegate = nil
-        if closePanels {
-            canvasPanel.orderOut(nil)
-            toolbarPanel.orderOut(nil)
-            canvasPanel.close()
-            toolbarPanel.close()
-        }
+        renderSelection = nil
+        selectionPreviewView = nil
+        canvasPanel.releaseContentAndClose(alreadyClosing: panel === canvasPanel)
+        toolbarPanel.releaseContentAndClose(alreadyClosing: panel === toolbarPanel)
         completion(image, selectionRect)
     }
 
@@ -2586,10 +2581,10 @@ private final class ScreenshotEditorWindowController: NSWindowController, NSWind
         outputGeneration = nil
         annotationDocument.onChange = nil
         canvas.onTextRequested = nil
-        if closeWindow {
-            window?.orderOut(nil)
-            window?.close()
-        }
+        window?.delegate = nil
+        window?.orderOut(nil)
+        window?.contentView = nil
+        if closeWindow { window?.close() }
         completion(image)
     }
 

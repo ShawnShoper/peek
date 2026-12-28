@@ -236,6 +236,7 @@ final class ScreenshotFrozenSelectionPreviewView: NSView {
         self.display = display
         self.selectionRect = selectionRect
         frozenImage = NSImage(cgImage: display.image, size: display.screenFrame.size)
+        frozenImage.cacheMode = .never
         super.init(frame: CGRect(origin: .zero, size: selectionRect.size))
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor

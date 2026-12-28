@@ -43,7 +43,8 @@ struct FileSearchCPUBudgetSnapshot: Equatable, Sendable {
 }
 
 /// Feedback throttle for measured indexing CPU, not total app CPU. Maintenance
-/// targets 0.6% of one core; full/recovery/manual passes use a bounded fast tier.
+/// targets 0.4% of one core. Automatic root recovery and explicit rebuilds
+/// have separate budgets so filesystem events cannot select the manual tier.
 actor FileSearchCPUBudget {
     let targetFraction: Double
     let microBatchSize: Int
@@ -55,7 +56,7 @@ actor FileSearchCPUBudget {
     private let workMeter: FileSearchCPUWorkMeter
 
     init(
-        targetFraction: Double = 0.006,
+        targetFraction: Double = 0.004,
         microBatchSize: Int = 24,
         windowDuration: TimeInterval = 60,
         maximumTargetFraction: Double = 0.009,
@@ -145,7 +146,7 @@ actor FileSearchCPUBudget {
 
 /// Disk activity is approximated by visited filesystem entries instead of
 /// bytes. Directory enumeration is metadata-heavy, so a token rate provides a
-/// stable ceiling without reading file contents. Both counting and indexing
+/// stable ceiling without reading file contents. Traversal and cleanup
 /// visits are charged. Fast and low-impact modes use independent
 /// instances and rates.
 actor FileSearchIOBudget {
